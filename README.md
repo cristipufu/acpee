@@ -87,6 +87,12 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 
 ## CLI Usage
 
+Install with Homebrew or download a [standalone release](https://github.com/cristipufu/acpee/releases/latest). Install the coding harnesses you want to use separately.
+
+```sh
+brew install cristipufu/tap/acpee
+```
+
 ```sh
 # Build optimized single-binary executable
 cargo build --release --locked
