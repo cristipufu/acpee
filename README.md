@@ -136,6 +136,11 @@ acpee profiles claude
 
 ## Running a coordinator
 
+Builders appear in `acpee status` as `spawning` as soon as the batch is accepted. Up to three workspaces are provisioned concurrently per batch. Git worktree creation, clones and merges have a 300-second timeout. Set `ACPEE_GIT_SLOW_TIMEOUT_SECS` in the daemon environment to change it. Quick Git queries have a 30-second timeout.
+
+If a batch is cancelled before it returns, acpee stops its workers and rolls back their workspaces. At startup, the daemon removes unreferenced worktrees that Git still marks as initializing. Other orphan paths appear in the top-level `orphans` array of `acpee status`.
+
+
 ### Build, review, and merge
 
 1. **Connect.** Add `acpee stdio` to the coordinator’s MCP servers. It starts and authenticates to the local daemon.

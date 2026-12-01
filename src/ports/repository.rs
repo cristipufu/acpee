@@ -6,6 +6,7 @@ use crate::ports::error::AppError;
 
 /// Durable persistence boundary backing stateless MCP requests.
 pub trait StateRepository: Send + Sync {
+    fn forget_agent(&self, id: &AgentId) -> Result<(), AppError>;
     fn record_process(&self, agent: &AgentId, process: &WorkerProcess) -> Result<(), AppError>;
     fn forget_process(&self, agent: &AgentId) -> Result<(), AppError>;
     fn owned_processes(&self) -> Result<Vec<(AgentId, WorkerProcess)>, AppError>;

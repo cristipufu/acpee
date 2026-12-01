@@ -1,3 +1,4 @@
+pub(crate) mod inventory;
 use crate::domain::agent::WorkspaceMode;
 use crate::domain::ids::AgentId;
 use crate::domain::path::strip_windows_verbatim_prefix;
@@ -12,14 +13,38 @@ use tokio::process::Command;
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+const GIT_SLOW_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
 pub struct GitWorkspaceManager {
     base_dir: PathBuf,
+    slow_timeout: Duration,
 }
 
 impl GitWorkspaceManager {
     #[must_use]
     pub fn new(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            slow_timeout: GIT_SLOW_TIMEOUT,
+        }
+    }
+
+    pub fn configured(base_dir: PathBuf) -> Result<Self, AppError> {
+        let mut manager = Self::new(base_dir);
+        if let Some(value) = std::env::var_os("ACPEE_GIT_SLOW_TIMEOUT_SECS") {
+            let seconds = value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|s| *s > 0)
+                .ok_or_else(|| {
+                    AppError::Workspace(
+                        "ACPEE_GIT_SLOW_TIMEOUT_SECS must be a positive number of seconds".into(),
+                    )
+                })?;
+            manager.slow_timeout = Duration::from_secs(seconds.into());
+        }
+        Ok(manager)
     }
 
     async fn git_status_paths(&self, workspace_cwd: &Path) -> Result<Vec<String>, AppError> {
@@ -35,8 +60,51 @@ impl GitWorkspaceManager {
     }
 
     async fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<String, AppError> {
+        self.git_until(cwd, args, &tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    async fn git_until(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<String, AppError> {
+        let output = self.git_output(cwd, args, cancel).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn git_output(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<std::process::Output, AppError> {
+        use super::process_group::SupervisedProcess;
+        use tokio::io::AsyncReadExt;
+        let mut operation = args;
+        while operation.starts_with(&["-c"]) && operation.len() >= 2 {
+            operation = &operation[2..];
+        }
+        let slow = operation.starts_with(&["worktree", "add"])
+            || matches!(
+                operation.first(),
+                Some(&"clone" | &"merge" | &"cherry-pick")
+            );
+        let timeout = if slow {
+            self.slow_timeout
+        } else {
+            GIT_COMMAND_TIMEOUT
+        };
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+            ])
             .args(args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
@@ -47,13 +115,40 @@ impl GitWorkspaceManager {
             cmd.as_std_mut().creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
 
-        let output = tokio::time::timeout(GIT_COMMAND_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| {
-                AppError::Workspace(format!("git command timed out: git {}", args.join(" ")))
-            })?
-            .map_err(|e| AppError::Workspace(format!("failed to execute git: {e}")))?;
-
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+        ] {
+            cmd.env_remove(key);
+        }
+        let mut pipes = SupervisedProcess::spawn(cmd).await?;
+        drop(pipes.stdin);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let run = async {
+            let (status, _, _) = tokio::try_join!(
+                pipes.process.wait(),
+                async { Ok::<_, AppError>(pipes.stdout.read_to_end(&mut stdout).await?) },
+                async { Ok::<_, AppError>(pipes.stderr.read_to_end(&mut stderr).await?) },
+            )?;
+            Ok::<_, AppError>(status)
+        };
+        let status = tokio::select! {
+            result=run=>result,
+            _=cancel.cancelled()=>Err(AppError::Workspace(format!("cancelled git {}",args.join(" ")))),
+            _=tokio::time::sleep(timeout)=>Err(AppError::Workspace(format!("{} git limit ({} s) exceeded: git {}",if slow {"slow"} else {"quick"},timeout.as_secs(),args.join(" ")))),
+        };
+        pipes.process.terminate_and_reap(Duration::ZERO).await?;
+        let output = std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AppError::Workspace(format!(
@@ -63,17 +158,41 @@ impl GitWorkspaceManager {
                 stderr.trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output)
     }
 }
 
 #[async_trait]
 impl WorkspaceManager for GitWorkspaceManager {
+    fn planned_cwd(&self, repo: &Path, id: &AgentId, mode: WorkspaceMode) -> PathBuf {
+        match mode {
+            WorkspaceMode::Shared => repo.to_owned(),
+            WorkspaceMode::GitWorktree => self.base_dir.join("worktrees").join(id.as_str()),
+            WorkspaceMode::TempClone => self.base_dir.join("clones").join(id.as_str()),
+        }
+    }
+
     async fn provision(
         &self,
         repo_root: &Path,
         agent_id: &AgentId,
         mode: WorkspaceMode,
+    ) -> Result<ProvisionedWorkspace, AppError> {
+        self.provision_cancellable(
+            repo_root,
+            agent_id,
+            mode,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn provision_cancellable(
+        &self,
+        repo_root: &Path,
+        agent_id: &AgentId,
+        mode: WorkspaceMode,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<ProvisionedWorkspace, AppError> {
         if !repo_root.is_absolute() {
             return Err(AppError::Workspace("repo_root must be absolute".into()));
@@ -103,11 +222,27 @@ impl WorkspaceManager for GitWorkspaceManager {
                     AppError::Workspace("non-UTF8 worktree path is unsupported".into())
                 })?;
 
-                self.run_git(
-                    &canonical_root,
-                    &["worktree", "add", "-b", &branch, wt_str, "HEAD"],
-                )
-                .await?;
+                let base = self
+                    .run_git(&canonical_root, &["rev-parse", "--verify", "HEAD^{commit}"])
+                    .await?;
+                let base = base.trim();
+                self.reserve_owner(agent_id, mode, &canonical_root, Some(base))
+                    .await?;
+                if let Err(error) = self
+                    .git_until(
+                        &canonical_root,
+                        &["worktree", "add", "-b", &branch, wt_str, base],
+                        cancel,
+                    )
+                    .await
+                {
+                    return match self.rollback_incomplete(agent_id).await {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(AppError::Workspace(format!(
+                            "{error}; rollback failed: {cleanup}"
+                        ))),
+                    };
+                }
 
                 let canonical_wt = tokio::fs::canonicalize(&wt_dir)
                     .await
@@ -133,18 +268,36 @@ impl WorkspaceManager for GitWorkspaceManager {
                     .to_str()
                     .ok_or_else(|| AppError::Workspace("non-UTF8 clone path".into()))?;
 
-                self.run_git(
-                    &clone_parent,
-                    &[
-                        "clone",
-                        "--no-hardlinks",
-                        "--dissociate",
-                        "--",
-                        src_str,
-                        dst_str,
-                    ],
-                )
-                .await?;
+                self.reserve_owner(agent_id, mode, &canonical_root, None)
+                    .await?;
+                if let Err(error) = self
+                    .git_until(
+                        &clone_parent,
+                        &[
+                            "clone",
+                            "--no-hardlinks",
+                            "--dissociate",
+                            "--",
+                            src_str,
+                            dst_str,
+                        ],
+                        cancel,
+                    )
+                    .await
+                {
+                    return match self.rollback_incomplete(agent_id).await {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(AppError::Workspace(format!(
+                            "{error}; rollback failed: {cleanup}"
+                        ))),
+                    };
+                }
+                if let Ok(base) = self
+                    .run_git(&clone_dir, &["rev-parse", "--verify", "HEAD"])
+                    .await
+                {
+                    self.write_owner(agent_id, mode, &canonical_root, Some(base.trim()))?;
+                }
 
                 let canonical_clone = tokio::fs::canonicalize(&clone_dir)
                     .await
@@ -265,32 +418,11 @@ impl WorkspaceManager for GitWorkspaceManager {
         })
     }
 
+    async fn rollback(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
+        self.discard(workspace, true).await
+    }
     async fn cleanup(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
-        match workspace.mode {
-            WorkspaceMode::Shared => Ok(()),
-            WorkspaceMode::GitWorktree => {
-                if workspace.cwd.exists()
-                    && let Some(wt_str) = workspace.cwd.to_str()
-                {
-                    self.run_git(
-                        &workspace.repo_root,
-                        &["worktree", "remove", "--force", wt_str],
-                    )
-                    .await?;
-                }
-                if let Some(branch) = workspace.worktree_branch.as_deref() {
-                    self.run_git(&workspace.repo_root, &["branch", "-D", branch])
-                        .await?;
-                }
-                Ok(())
-            }
-            WorkspaceMode::TempClone => {
-                if workspace.cwd.exists() {
-                    tokio::fs::remove_dir_all(&workspace.cwd).await?;
-                }
-                Ok(())
-            }
-        }
+        self.discard(workspace, false).await
     }
 }
 

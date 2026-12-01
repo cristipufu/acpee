@@ -152,6 +152,13 @@ fn store_interrupt(conn: &Connection, record: &InterruptRecord) -> Result<(), Ap
 }
 
 impl StateRepository for SqliteStateRepository {
+    fn forget_agent(&self, id: &AgentId) -> Result<(), AppError> {
+        self.lock_conn()
+            .execute("DELETE FROM agents WHERE id=?1", [id.as_str()])
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     fn record_process(&self, agent: &AgentId, process: &WorkerProcess) -> Result<(), AppError> {
         self.lock_conn()
             .execute(

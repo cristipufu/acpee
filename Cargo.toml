@@ -1,6 +1,6 @@
 [package]
 name = "acpee"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "Stateless MCP server and Rust daemon for orchestrating coding agents over Agent Client Protocol (ACP)."
 license = "MIT"
@@ -43,7 +43,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "io-std", "sync", "time", "signal", "fs"] }
-tokio-util = "0.7"
+tokio-util = {version = "0.7", features = ["rt"]}
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

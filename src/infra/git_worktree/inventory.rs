@@ -1,0 +1,559 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io::Write;
+
+#[derive(Serialize, Deserialize)]
+struct Ownership {
+    repo_root: PathBuf,
+    workspace_mode: String,
+    base: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkspaceTarget {
+    pub id: String,
+    pub mode: WorkspaceMode,
+    pub cwd: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceInspection {
+    pub dirty: Option<usize>,
+    pub commits: Option<u64>,
+    pub exists: bool,
+    pub registered: bool,
+    pub tip: Option<String>,
+    branch_elsewhere: bool,
+    unfinished: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchCleanup {
+    IfClean,
+    Discard,
+}
+
+impl WorkspaceInspection {
+    pub fn deletes_branch(&self) -> bool {
+        self.commits == Some(0) && self.tip.is_some() && !self.branch_elsewhere
+    }
+}
+
+fn invalid(message: impl Into<String>) -> AppError {
+    AppError::Workspace(message.into())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix("agt_")
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(&p);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        return normalized(parent).join(name);
+    }
+    path.to_owned()
+}
+
+/// Symlinked workspace roots must never turn a cleanup into deletion elsewhere.
+fn directory(path: &Path) -> Result<bool, AppError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => Ok(true),
+        Ok(_) => Err(invalid(format!(
+            "expected an owned directory at {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn bucket(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::GitWorktree => "worktrees",
+        WorkspaceMode::TempClone => "clones",
+        WorkspaceMode::Shared => "",
+    }
+}
+
+impl GitWorkspaceManager {
+    fn owner_path(&self, id: &str) -> Result<PathBuf, AppError> {
+        if !valid_id(id) {
+            return Err(invalid(format!("invalid acpee workspace ID: {id}")));
+        }
+        let parent = self.base_dir.join("ownership");
+        directory(&parent)?;
+        Ok(parent.join(id))
+    }
+
+    pub(super) async fn reserve_owner(
+        &self,
+        id: &AgentId,
+        mode: WorkspaceMode,
+        repo: &Path,
+        base: Option<&str>,
+    ) -> Result<(), AppError> {
+        let parent = self.base_dir.join(bucket(mode));
+        directory(&parent)?;
+        let cwd = parent.join(id.as_str());
+        if std::fs::symlink_metadata(&cwd).is_ok() || self.owner_path(id.as_str())?.try_exists()? {
+            return Err(invalid("workspace already exists"));
+        }
+        if mode == WorkspaceMode::GitWorktree {
+            let reference = format!("refs/heads/acpee/{id}");
+            if !self
+                .run_git(repo, &["for-each-ref", "--format=%(refname)", &reference])
+                .await?
+                .trim()
+                .is_empty()
+            {
+                return Err(invalid("workspace branch already exists"));
+            }
+        }
+        self.write_owner(id, mode, repo, base)
+    }
+
+    pub(super) fn write_owner(
+        &self,
+        id: &AgentId,
+        mode: WorkspaceMode,
+        repo: &Path,
+        base: Option<&str>,
+    ) -> Result<(), AppError> {
+        let path = self.owner_path(id.as_str())?;
+        let dir = self.base_dir.join("ownership");
+        std::fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        let owner = Ownership {
+            repo_root: repo.to_owned(),
+            workspace_mode: mode.as_str().into(),
+            base: base.map(str::to_owned),
+        };
+        serde_json::to_writer(file.as_file_mut(), &owner).map_err(|e| invalid(e.to_string()))?;
+        file.flush()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn owner(&self, id: &str) -> Result<Option<Ownership>, AppError> {
+        let path = self.owner_path(id)?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {
+                serde_json::from_slice(&std::fs::read(path)?)
+                    .map(Some)
+                    .map_err(|e| invalid(e.to_string()))
+            }
+            Ok(_) => Err(invalid("invalid ownership file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn forget_owner(&self, id: &str) -> Result<(), AppError> {
+        match std::fs::remove_file(self.owner_path(id)?) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    pub(crate) fn orphan_ids(
+        &self,
+        recorded: &BTreeSet<String>,
+    ) -> Result<BTreeSet<(String, String)>, AppError> {
+        let mut found = BTreeSet::new();
+        for folder in ["worktrees", "clones", "ownership"] {
+            let path = self.base_dir.join(folder);
+            if !directory(&path)? {
+                continue;
+            }
+            for entry in std::fs::read_dir(path)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if !recorded.contains(&name) {
+                    found.insert((name, folder.to_string()));
+                }
+            }
+        }
+        let physical: BTreeSet<_> = found
+            .iter()
+            .filter(|(_, dir)| dir != "ownership")
+            .map(|(id, _)| id.clone())
+            .collect();
+        found.retain(|(id, dir)| dir != "ownership" || !physical.contains(id));
+        Ok(found)
+    }
+
+    pub(crate) async fn orphan_target(
+        &self,
+        id: &str,
+        folder: &str,
+    ) -> Result<WorkspaceTarget, AppError> {
+        let owner = self.owner(id)?;
+        let mode = if folder == "worktrees"
+            || (folder == "ownership"
+                && owner
+                    .as_ref()
+                    .is_some_and(|o| o.workspace_mode == "git_worktree"))
+        {
+            WorkspaceMode::GitWorktree
+        } else {
+            WorkspaceMode::TempClone
+        };
+        let cwd = self.base_dir.join(bucket(mode)).join(id);
+        directory(&self.base_dir.join(bucket(mode)))?;
+        directory(&cwd)?;
+        let repo = match owner {
+            Some(o) if o.workspace_mode == mode.as_str() => o.repo_root,
+            Some(_) => return Err(invalid("ownership mode mismatch")),
+            None if mode == WorkspaceMode::GitWorktree => self
+                .worktree_list(&cwd)
+                .await?
+                .into_iter()
+                .next()
+                .map(|(p, _)| p)
+                .ok_or_else(|| invalid("unknown originating repository"))?,
+            None => return Err(invalid("unrecorded clone has no acpee ownership file")),
+        };
+        Ok(WorkspaceTarget {
+            id: id.into(),
+            mode,
+            cwd,
+            repo,
+            branch: (mode == WorkspaceMode::GitWorktree).then(|| format!("acpee/{id}")),
+        })
+    }
+
+    async fn worktree_list(&self, repo: &Path) -> Result<Vec<(PathBuf, String)>, AppError> {
+        let listing = self
+            .run_git(repo, &["worktree", "list", "--porcelain", "-z"])
+            .await?;
+        let mut entries = Vec::new();
+        for block in listing.split("\0\0") {
+            let mut fields = block.split('\0');
+            if let Some(path) = fields.next().and_then(|f| f.strip_prefix("worktree ")) {
+                let branch = fields
+                    .find_map(|f| f.strip_prefix("branch refs/heads/"))
+                    .unwrap_or_default();
+                entries.push((normalized(Path::new(path)), branch.to_owned()));
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn dirty_count(&self, cwd: &Path) -> Option<usize> {
+        self.run_git(
+            cwd,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "-z",
+                "--untracked-files=all",
+            ],
+        )
+        .await
+        .ok()
+        .map(|s| s.bytes().filter(|b| *b == 0).count())
+    }
+
+    async fn inspect(
+        &self,
+        target: &WorkspaceTarget,
+        unfinished: bool,
+    ) -> Result<WorkspaceInspection, AppError> {
+        let mut view = WorkspaceInspection {
+            unfinished,
+            ..Default::default()
+        };
+        if target.mode == WorkspaceMode::Shared {
+            view.dirty = self.dirty_count(&target.cwd).await;
+            return Ok(view);
+        }
+        let owner = self.owner(&target.id)?;
+        let parent = self.base_dir.join(bucket(target.mode));
+        directory(&parent)?;
+        let expected = normalized(&parent).join(&target.id);
+        view.exists = directory(&expected)?;
+        if expected != target.cwd && expected != normalized(&target.cwd) {
+            return Err(invalid(
+                "workspace path does not match the state directory and agent ID",
+            ));
+        }
+        if owner
+            .as_ref()
+            .is_some_and(|o| o.workspace_mode != target.mode.as_str() || o.repo_root != target.repo)
+        {
+            return Err(invalid("workspace ownership mismatch"));
+        }
+        if view.exists {
+            view.dirty = self.dirty_count(&expected).await;
+        }
+        let base = owner.and_then(|o| o.base);
+        if target.mode == WorkspaceMode::TempClone {
+            if view.exists
+                && let Some(base) = base
+            {
+                view.commits = self.count_since(&expected, &base, "HEAD").await;
+            }
+            return Ok(view);
+        }
+        let branch = format!("acpee/{}", target.id);
+        if target.branch.as_deref() != Some(branch.as_str()) {
+            return Err(invalid("unexpected workspace branch"));
+        }
+        let entries = self.worktree_list(&target.repo).await?;
+        for (path, selected) in entries {
+            if path == expected {
+                if selected != branch && !(unfinished && selected.is_empty()) {
+                    return Err(invalid(
+                        "owned worktree has switched branches or detached HEAD; preserve it for inspection",
+                    ));
+                }
+                view.registered = true;
+            } else if selected == branch {
+                view.branch_elsewhere = true;
+            }
+        }
+        if view.exists && !view.registered && !unfinished {
+            return Err(invalid("directory is not the registered acpee worktree"));
+        }
+        let reference = format!("refs/heads/{branch}");
+        let refs = self
+            .run_git(
+                &target.repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    &reference,
+                ],
+            )
+            .await?;
+        view.tip = refs.lines().find_map(|line| {
+            line.split_once(' ')
+                .filter(|(r, _)| *r == reference)
+                .map(|(_, oid)| oid.to_owned())
+        });
+        if let Some(tip) = &view.tip {
+            let base = match base {
+                Some(base) => Some(base),
+                None => self
+                    .run_git(
+                        &target.repo,
+                        &["reflog", "show", "--format=%H%x09%gs", &reference],
+                    )
+                    .await
+                    .ok()
+                    .and_then(|log| {
+                        log.lines()
+                            .last()?
+                            .split_once('\t')
+                            .filter(|(_, msg)| msg.starts_with("branch: Created from "))
+                            .map(|(oid, _)| oid.into())
+                    }),
+            };
+            if let Some(base) = base {
+                view.commits = self.count_since(&target.repo, &base, tip).await;
+            }
+        }
+        Ok(view)
+    }
+
+    async fn count_since(&self, repo: &Path, base: &str, tip: &str) -> Option<u64> {
+        if ![40, 64].contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.run_git(
+            repo,
+            &["rev-list", "--count", &format!("{base}..{tip}"), "--"],
+        )
+        .await
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+    }
+
+    pub(crate) async fn remove_target(
+        &self,
+        target: &WorkspaceTarget,
+        view: &WorkspaceInspection,
+        policy: BranchCleanup,
+        removed: &mut bool,
+        branch_deleted: &mut bool,
+    ) -> Result<(), AppError> {
+        let owned_path = self.base_dir.join(bucket(target.mode)).join(&target.id);
+        match target.mode {
+            WorkspaceMode::Shared => return Ok(()),
+            WorkspaceMode::TempClone if view.exists => {
+                tokio::fs::remove_dir_all(&owned_path).await?;
+                *removed = true;
+            }
+            WorkspaceMode::GitWorktree => {
+                if view.registered {
+                    let path = owned_path
+                        .to_str()
+                        .ok_or_else(|| invalid("non-UTF8 worktree path"))?;
+                    // Targeted deregistration also handles a missing directory without pruning unrelated worktrees.
+                    let args = ["worktree", "remove", "-f", "-f", path];
+                    if let Err(error) = self.run_git(&target.repo, &args).await {
+                        // An interrupted Git checkout can leave the registration and a
+                        // partial directory, without even the .git pointer Git validates.
+                        if !view.unfinished {
+                            return Err(error);
+                        }
+                        if directory(&owned_path)? {
+                            tokio::fs::remove_dir_all(&owned_path).await?;
+                        }
+                        self.run_git(&target.repo, &args).await?;
+                    }
+                    *removed = true;
+                }
+                // A failed checkout may be left without a Git registration.
+                if directory(&owned_path)? {
+                    tokio::fs::remove_dir_all(&owned_path).await?;
+                    *removed = true;
+                }
+                if (view.deletes_branch()
+                    || policy == BranchCleanup::Discard && !view.branch_elsewhere)
+                    && let (Some(branch), Some(old)) = (&target.branch, &view.tip)
+                {
+                    if self
+                        .worktree_list(&target.repo)
+                        .await?
+                        .iter()
+                        .any(|(_, b)| b == branch)
+                    {
+                        return Err(invalid("branch is checked out in another worktree"));
+                    }
+                    self.run_git(
+                        &target.repo,
+                        &["update-ref", "-d", &format!("refs/heads/{branch}"), old],
+                    )
+                    .await?;
+                    *branch_deleted = true;
+                }
+                // A repository-wide prune can also remove other applications' entries.
+                // Run it only when the targeted removal left no unrelated candidates.
+                let candidates = self
+                    .git_output(
+                        &target.repo,
+                        &["worktree", "prune", "--dry-run", "--expire", "now"],
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await?;
+                if candidates.stdout.is_empty() && candidates.stderr.is_empty() {
+                    self.run_git(&target.repo, &["worktree", "prune", "--expire", "now"])
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+        self.forget_owner(&target.id)
+    }
+
+    pub async fn sweep_orphans(
+        &self,
+        recorded: &BTreeSet<String>,
+    ) -> Result<Vec<std::path::PathBuf>, AppError> {
+        let mut retained = Vec::new();
+        for (id, folder) in self.orphan_ids(recorded)? {
+            let path = self.base_dir.join(&folder).join(&id);
+            let result = async {
+                let target = self.orphan_target(&id, &folder).await?;
+                if target.mode == WorkspaceMode::GitWorktree && self.initializing(&target).await? {
+                    let view = self.inspect(&target, true).await?;
+                    self.remove_target(
+                        &target,
+                        &view,
+                        BranchCleanup::IfClean,
+                        &mut false,
+                        &mut false,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                Ok::<_, AppError>(false)
+            }
+            .await;
+            if !matches!(result, Ok(true)) {
+                if let Err(e) = result {
+                    tracing::warn!(workspace=%path.display(),%e,"retained orphan");
+                }
+                retained.push(path);
+            }
+        }
+        Ok(retained)
+    }
+
+    async fn initializing(&self, target: &WorkspaceTarget) -> Result<bool, AppError> {
+        let output = self
+            .run_git(&target.repo, &["worktree", "list", "--porcelain", "-z"])
+            .await?;
+        Ok(output.split("\0\0").any(|entry| {
+            let mut fields = entry.split('\0');
+            fields
+                .next()
+                .and_then(|f| f.strip_prefix("worktree "))
+                .is_some_and(|path| normalized(Path::new(path)) == normalized(&target.cwd))
+                && fields.any(|f| f == "locked initializing")
+        }))
+    }
+
+    pub(super) async fn discard(
+        &self,
+        workspace: &ProvisionedWorkspace,
+        unfinished: bool,
+    ) -> Result<(), AppError> {
+        if workspace.mode == WorkspaceMode::Shared {
+            return Ok(());
+        }
+        let id = workspace
+            .cwd
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("missing workspace ID"))?;
+        let target = WorkspaceTarget {
+            id: id.into(),
+            mode: workspace.mode,
+            cwd: workspace.cwd.clone(),
+            repo: workspace.repo_root.clone(),
+            branch: workspace.worktree_branch.clone(),
+        };
+        let view = self.inspect(&target, unfinished).await?;
+        self.remove_target(
+            &target,
+            &view,
+            BranchCleanup::Discard,
+            &mut false,
+            &mut false,
+        )
+        .await
+    }
+
+    pub(super) async fn rollback_incomplete(&self, id: &AgentId) -> Result<(), AppError> {
+        let target = self.orphan_target(id.as_str(), "ownership").await?;
+        let view = self.inspect(&target, true).await?;
+        self.remove_target(
+            &target,
+            &view,
+            BranchCleanup::Discard,
+            &mut false,
+            &mut false,
+        )
+        .await
+    }
+}

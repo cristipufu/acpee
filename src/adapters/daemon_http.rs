@@ -44,9 +44,11 @@ pub fn daemon_info_path(state_dir: &Path) -> PathBuf {
 struct DaemonHttpState {
     orchestrator: Arc<OrchestratorService>,
     bind: SocketAddr,
+    orphans: Arc<Vec<PathBuf>>,
 }
 
-pub fn build_http_router(
+fn build_http_router(
+    orphans: Vec<PathBuf>,
     orchestrator: Arc<OrchestratorService>,
     task_manager: TaskManager,
     bind: SocketAddr,
@@ -73,7 +75,11 @@ pub fn build_http_router(
         worker_cfg,
     );
 
-    let shared = DaemonHttpState { orchestrator, bind };
+    let shared = DaemonHttpState {
+        orchestrator,
+        bind,
+        orphans: Arc::new(orphans),
+    };
 
     Router::new()
         .route("/v1/status", get(status_handler))
@@ -89,7 +95,7 @@ pub fn build_http_router(
 
 async fn authenticate_coordinator(
     State(token): State<CoordinatorToken>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let candidate = request
@@ -100,7 +106,18 @@ async fn authenticate_coordinator(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, value)| value);
     if candidate.is_some_and(|value| token.verify(value)) {
-        Ok(next.run(request).await)
+        let disconnected = CancellationToken::new();
+        let guard = disconnected.clone().drop_guard();
+        request.extensions_mut().insert(disconnected);
+        let response = next.run(request).await;
+        // Legacy MCP may return a streaming response before the tool finishes.
+        use http_body_util::BodyExt;
+        Ok(response.map(|body| {
+            axum::body::Body::new(body.map_frame(move |frame| {
+                let _keep_alive = &guard;
+                frame
+            }))
+        }))
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -118,10 +135,12 @@ async fn health_handler(State(state): State<DaemonHttpState>) -> Json<Value> {
 
 #[serde_with::serde_as]
 #[derive(Serialize)]
-#[serde(transparent)]
-struct StatusResponse(
-    #[serde_as(as = "crate::wire::JsonModel")] crate::app::views::AwaitEventsSnapshot,
-);
+struct StatusResponse {
+    #[serde(flatten)]
+    #[serde_as(as = "crate::wire::JsonModel")]
+    snapshot: crate::app::views::AwaitEventsSnapshot,
+    orphans: Vec<PathBuf>,
+}
 
 async fn status_handler(
     State(state): State<DaemonHttpState>,
@@ -130,7 +149,12 @@ async fn status_handler(
         .orchestrator
         .status
         .snapshot(None, None)
-        .map(|snapshot| Json(StatusResponse(snapshot)))
+        .map(|snapshot| {
+            Json(StatusResponse {
+                snapshot,
+                orphans: state.orphans.as_ref().clone(),
+            })
+        })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -163,13 +187,18 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
 
     let acpee_exe = std::env::current_exe()?;
 
+    let git = Arc::new(GitWorkspaceManager::configured(state_dir.to_path_buf())?);
+    let records = repo.list_agents()?;
+    let orphans = git
+        .sweep_orphans(&records.iter().map(|r| r.info.id.to_string()).collect())
+        .await?;
     let orchestrator = OrchestratorService::new(
         OrchestratorConfig {
             daemon_base_url: base_url.clone(),
             acpee_executable: acpee_exe,
         },
         Arc::new(StdioAcpRuntime),
-        Arc::new(GitWorkspaceManager::new(state_dir.to_path_buf())),
+        git,
         repo.clone(),
         Arc::new(StaticProfileCatalog::with_builtins()),
     );
@@ -188,6 +217,7 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
     )?;
 
     let router = build_http_router(
+        orphans,
         Arc::clone(&orchestrator),
         task_manager.clone(),
         actual_addr,

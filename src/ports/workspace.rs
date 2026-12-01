@@ -33,6 +33,19 @@ pub struct WorkspaceMergeOutcome {
 
 #[async_trait]
 pub trait WorkspaceManager: Send + Sync {
+    fn planned_cwd(&self, repo: &Path, id: &AgentId, mode: WorkspaceMode) -> PathBuf;
+
+    async fn provision_cancellable(
+        &self,
+        repo: &Path,
+        id: &AgentId,
+        mode: WorkspaceMode,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<ProvisionedWorkspace, AppError> {
+        let _ = cancel;
+        self.provision(repo, id, mode).await
+    }
+
     async fn provision(
         &self,
         repo_root: &Path,
@@ -49,6 +62,10 @@ pub trait WorkspaceManager: Send + Sync {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError>;
+
+    async fn rollback(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
+        self.cleanup(workspace).await
+    }
 
     async fn cleanup(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError>;
 }

@@ -197,6 +197,14 @@ impl SupervisedProcess {
         })
     }
 
+    pub async fn wait(&self) -> Result<std::process::ExitStatus, AppError> {
+        let mut guard = self.child.lock().await;
+        let child = guard
+            .as_mut()
+            .ok_or_else(|| AppError::Runtime("process already reaped".into()))?;
+        Ok(child.wait().await?)
+    }
+
     #[must_use]
     pub fn group_id(&self) -> u32 {
         self.group_id

@@ -33,32 +33,155 @@ impl WorkspaceService {
             )
             .into());
         }
-        let mut summaries = Vec::with_capacity(requests.len());
-        for req in requests {
-            let name = req.name.clone();
-            let profile = req.profile.clone();
-            // The daemon owns provisioning through cleanup even if the MCP caller disconnects.
-            let service = Arc::clone(self);
-            let result = tokio::spawn(async move { service.spawn_single_agent(req).await })
-                .await
-                .map_err(|e| AppError::Runtime(e.to_string()))
-                .and_then(|result| result);
-            summaries.push(match result {
-                Ok(agent) => SpawnResult::Spawned(agent),
-                Err(err) => SpawnResult::Failed {
-                    name,
-                    profile,
-                    error: err.to_string(),
-                },
-            });
+        let service = self.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move { service.run_batch(requests, sender, cancel).await });
+        receiver
+            .await
+            .map_err(|e| AppError::Runtime(e.to_string()))?
+    }
+
+    async fn run_batch(
+        self: Arc<Self>,
+        requests: Vec<SpawnAgentRequest>,
+        sender: tokio::sync::oneshot::Sender<Result<Vec<SpawnResult>, AppError>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        const PARALLEL_SPAWNS: usize = 3;
+        let mut results = Vec::with_capacity(requests.len());
+        let mut waiting = Vec::new();
+        for (index, req) in requests.into_iter().enumerate() {
+            match self.reserve(&req) {
+                Ok(info) => waiting.push((index, req, info)),
+                Err(error) => results.push((
+                    index,
+                    SpawnResult::Failed {
+                        name: req.name,
+                        profile: req.profile,
+                        error: error.to_string(),
+                    },
+                )),
+            }
         }
-        Ok(summaries)
+        let mut pending = waiting.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        loop {
+            while !sender.is_closed() && running.len() < PARALLEL_SPAWNS {
+                let Some((index, req, info)) = pending.next() else {
+                    break;
+                };
+                let service = self.clone();
+                let cancel = cancel.clone();
+                running.spawn(async move {
+                    let name = req.name.clone();
+                    let profile = req.profile.clone();
+                    let result = match service.spawn_single_agent(req, info.clone(), &cancel).await
+                    {
+                        Ok(agent) => SpawnResult::Spawned(agent),
+                        Err(error) => {
+                            let failure = service
+                                .registry
+                                .forget_spawn(&info.id)
+                                .err()
+                                .unwrap_or(error);
+                            SpawnResult::Failed {
+                                name,
+                                profile,
+                                error: failure.to_string(),
+                            }
+                        }
+                    };
+                    (index, result)
+                });
+            }
+            match running.join_next().await {
+                Some(Ok(result)) => results.push(result),
+                Some(Err(error)) => tracing::error!(%error, "spawn task failed"),
+                None => break,
+            }
+        }
+        for (_, _, info) in pending {
+            if let Err(e) = self.registry.forget_spawn(&info.id) {
+                tracing::error!(%e,"forget queued spawn");
+            }
+        }
+        results.sort_by_key(|(index, _)| *index);
+        let ordered = results.into_iter().map(|(_, result)| result).collect();
+        if let Err(Ok(abandoned)) = sender.send(Ok(ordered)) {
+            for result in abandoned {
+                if let SpawnResult::Spawned(agent) = result
+                    && let Err(error) = self.rollback_spawn(&agent.agent_id).await
+                {
+                    tracing::error!(%error, agent_id=%agent.agent_id, "disconnected spawn rollback failed");
+                }
+            }
+        }
+    }
+
+    async fn rollback_spawn(&self, id: &AgentId) -> Result<(), AppError> {
+        let info = self.registry.agent(id)?.info;
+        self.registry.kill(id).await?;
+        self.workspaces
+            .rollback(&ProvisionedWorkspace {
+                mode: info.workspace_mode,
+                repo_root: info.repo_root,
+                cwd: info.cwd,
+                worktree_branch: info.worktree_branch,
+            })
+            .await?;
+        self.registry.forget_spawn(id)
+    }
+
+    fn reserve(&self, req: &SpawnAgentRequest) -> Result<AgentInfo, AppError> {
+        let id = AgentId::generate();
+        let (mode, repo, cwd, branch) = if let Some(builder) = &req.worktree_of {
+            let b = self.registry.agent(builder)?.info;
+            (WorkspaceMode::Shared, b.repo_root, b.cwd, b.worktree_branch)
+        } else {
+            let repo = req.repo_root.clone().ok_or_else(|| {
+                DomainError::InvalidInput("repo_root is required for a new workspace".into())
+            })?;
+            let mode = req
+                .workspace_mode
+                .unwrap_or(if req.role == RolePreset::Builder {
+                    WorkspaceMode::GitWorktree
+                } else {
+                    WorkspaceMode::Shared
+                });
+            let cwd = self.workspaces.planned_cwd(&repo, &id, mode);
+            (
+                mode,
+                repo,
+                cwd,
+                (mode == WorkspaceMode::GitWorktree).then(|| format!("acpee/{id}")),
+            )
+        };
+        let info = AgentInfo {
+            id,
+            name: req.name.clone(),
+            profile_id: req.profile.clone(),
+            role: req.role,
+            group_id: req.group_id.clone(),
+            workspace_mode: mode,
+            worktree_of: req.worktree_of.clone(),
+            repo_root: repo,
+            cwd,
+            worktree_branch: branch,
+            acp_session_id: None,
+            selection: Default::default(),
+            created_at_epoch_ms: now_epoch_ms(),
+        };
+        self.registry.record_spawning(&info)?;
+        Ok(info)
     }
 
     async fn prepare_workspace(
         &self,
         agent: &AgentId,
         req: &SpawnAgentRequest,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<
         (
             ProvisionedWorkspace,
@@ -109,20 +232,27 @@ impl WorkspaceService {
             } else {
                 WorkspaceMode::Shared
             });
-        Ok((self.workspaces.provision(root, agent, mode).await?, None))
+        Ok((
+            self.workspaces
+                .provision_cancellable(root, agent, mode, cancel)
+                .await?,
+            None,
+        ))
     }
 
     async fn spawn_single_agent(
         self: &Arc<Self>,
         req: SpawnAgentRequest,
+        mut info: AgentInfo,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<SpawnedAgentSummary, AppError> {
         let profile = self
             .profiles
             .resolve(&req.profile)
             .ok_or_else(|| DomainError::ProfileNotFound(req.profile.clone()))?;
 
-        let agent_id = AgentId::generate();
-        let (provisioned, attachment) = self.prepare_workspace(&agent_id, &req).await?;
+        let agent_id = info.id.clone();
+        let (provisioned, attachment) = self.prepare_workspace(&agent_id, &req, cancel).await?;
 
         let worker_token = WorkerToken::generate();
         let spec = SpawnSessionSpec {
@@ -140,24 +270,13 @@ impl WorkspaceService {
             },
         };
 
-        let mut info = AgentInfo {
-            id: agent_id.clone(),
-            name: req.name.clone(),
-            profile_id: profile.id.clone(),
-            role: req.role,
-            group_id: req.group_id,
-            workspace_mode: provisioned.mode,
-            worktree_of: req.worktree_of,
-            repo_root: provisioned.repo_root.clone(),
-            cwd: provisioned.cwd.clone(),
-            worktree_branch: provisioned.worktree_branch.clone(),
-            acp_session_id: None,
-            selection: Default::default(),
-            created_at_epoch_ms: now_epoch_ms(),
-        };
+        info.cwd = provisioned.cwd.clone();
+        info.repo_root = provisioned.repo_root.clone();
         let sink: Arc<dyn RuntimeEventSink> = self.callbacks.clone();
         let launch = async {
-            self.registry.record_spawning(&info)?;
+            if cancel.is_cancelled() {
+                return Err(AppError::Runtime("spawn cancelled".into()));
+            }
             let session = self.runtime.spawn_session(spec, sink).await?;
             self.registry
                 .publish(&mut info, attachment, worker_token, session.clone())
@@ -167,8 +286,8 @@ impl WorkspaceService {
         let acp_session_id = match launch.await {
             Ok(id) => id,
             Err(error) => {
-                let cleanup = self.workspaces.cleanup(&provisioned).await;
-                self.registry.fail_spawn(info)?;
+                let cleanup = self.workspaces.rollback(&provisioned).await;
+
                 cleanup
                     .map_err(|e| AppError::Workspace(format!("{error}; rollback failed: {e}")))?;
                 return Err(error);

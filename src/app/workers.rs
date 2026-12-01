@@ -148,10 +148,10 @@ impl WorkerRegistry {
         Ok(())
     }
 
-    pub(super) fn fail_spawn(&self, info: AgentInfo) -> Result<(), AppError> {
-        let mut record = AgentRecord::from_state(info, AgentStatus::Spawning);
-        record.transition_to(AgentStatus::Failed)?;
-        self.save_spawn_state(&record)
+    pub(super) fn forget_spawn(&self, id: &AgentId) -> Result<(), AppError> {
+        self.repo.forget_agent(id)?;
+        self.events.transition(id);
+        Ok(())
     }
 
     pub(super) async fn publish(

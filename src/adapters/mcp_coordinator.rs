@@ -298,13 +298,24 @@ impl CoordinatorMcpServer {
     async fn spawn_agents(
         &self,
         Parameters(params): Parameters<SpawnAgentsParams>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        match self
-            .orchestrator
-            .workspaces
-            .spawn_agents(params.agents)
-            .await
-        {
+        let disconnected = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| {
+                parts
+                    .extensions
+                    .get::<tokio_util::sync::CancellationToken>()
+            })
+            .cloned()
+            .unwrap_or_default();
+        let result = tokio::select! {
+            result=self.orchestrator.workspaces.spawn_agents(params.agents)=>result,
+            _=context.ct.cancelled()=>Err(crate::ports::error::AppError::Runtime("spawn cancelled".into())),
+            _=disconnected.cancelled()=>Err(crate::ports::error::AppError::Runtime("spawn caller disconnected".into())),
+        };
+        match result {
             Ok(spawned) => json_result(&spawned),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 err.to_string(),

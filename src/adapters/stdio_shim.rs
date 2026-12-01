@@ -176,19 +176,47 @@ async fn bridge_stdio_to_http(
     let mut stdout = tokio::io::stdout();
     let mut mcp_session_id: Option<String> = None;
 
-    while let Some(line) = lines.next_line().await? {
+    let mut queued = std::collections::VecDeque::new();
+    loop {
+        let line = match queued.pop_front() {
+            Some(line) => line,
+            None => match lines.next_line().await? {
+                Some(line) => line,
+                None => break,
+            },
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let response = post_mcp_frame(
+        let frame = serde_json::from_str::<serde_json::Value>(trimmed).ok();
+        let is_spawn = frame
+            .as_ref()
+            .is_some_and(|f| f["method"] == "tools/call" && f["params"]["name"] == "spawn_agents");
+        let session_id = mcp_session_id.clone();
+        let post = post_mcp_frame(
             addr,
             path,
             trimmed.as_bytes().to_vec(),
-            mcp_session_id.as_deref(),
+            session_id.as_deref(),
             bearer_token,
-        )
-        .await?;
+        );
+        tokio::pin!(post);
+        let response = if is_spawn {
+            loop {
+                tokio::select! {
+                    response=&mut post=>break Some(response?),
+                    next=lines.next_line()=>{
+                        let Some(next)=next? else {return Ok(());};
+                        if serde_json::from_str::<serde_json::Value>(&next).ok().is_some_and(|f|f["method"]=="notifications/cancelled" && frame.as_ref().is_some_and(|request|f["params"]["requestId"]==request["id"])) {break None;}
+                        queued.push_back(next);
+                    }
+                }
+            }
+        } else {
+            Some(post.await?)
+        };
+        let Some(response) = response else { continue };
 
         if let Some(new_sid) = response.session_id {
             mcp_session_id = Some(new_sid);
@@ -221,9 +249,9 @@ async fn post_mcp_frame(
         .await
         .map_err(|e| AppError::Runtime(format!("HTTP handshake to daemon failed: {e}")))?;
 
-    tokio::spawn(async move {
+    let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let mut builder = Request::builder()
         .method(Method::POST)
@@ -340,18 +368,27 @@ async fn http_get(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Bytes), AppError> {
+    http_request(Method::GET, addr, path, token).await
+}
+
+pub(super) async fn http_request(
+    method: Method,
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(StatusCode, Bytes), AppError> {
     let stream = TcpStream::connect(addr).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| AppError::Runtime(format!("HTTP handshake failed: {e}")))?;
 
-    tokio::spawn(async move {
+    let _connection = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let mut builder = Request::builder()
-        .method(Method::GET)
+        .method(method)
         .uri(path)
         .header(http::header::HOST, addr.to_string());
     if let Some(token) = token {

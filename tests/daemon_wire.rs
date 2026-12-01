@@ -1,3 +1,5 @@
+#[path = "fixtures/creation.rs"]
+mod creation;
 #[path = "fixtures/peer.rs"]
 mod peer;
 #[path = "fixtures/wire.rs"]
@@ -43,11 +45,15 @@ impl Fixture {
     }
 
     async fn daemon(&self) -> Result<Child> {
+        self.daemon_with_timeout(300).await
+    }
+    async fn daemon_with_timeout(&self, seconds: u32) -> Result<Child> {
         std::fs::create_dir_all(self.state())?;
         let child = Command::new(BINARY)
             .arg("--state-dir")
             .arg(self.state())
             .args(["daemon", "run", "--background", "--bind", "127.0.0.1:0"])
+            .env("ACPEE_GIT_SLOW_TIMEOUT_SECS", seconds.to_string())
             .env("RUST_LOG", "acpee=info")
             .env("PATH", &self.env_path)
             .env("ACPEE_FIXTURE_SECRET", "must be scrubbed")
@@ -545,12 +551,19 @@ async fn daemon_wire() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "--acpee-test-filter") {
+        return creation::filter_helper(args[2].to_str().context("phase")?, Path::new(&args[3]));
+    }
     match std::env::current_exe()?
         .file_stem()
         .and_then(|name| name.to_str())
     {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
-        _ => daemon_wire().await,
+        _ => {
+            creation::exercise().await?;
+            daemon_wire().await
+        }
     }
 }
