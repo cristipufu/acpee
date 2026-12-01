@@ -1,6 +1,6 @@
 use super::commands::*;
-use super::workers::{LiveWorker, WorkerRegistry, now_epoch_ms};
-use crate::domain::agent::{AgentRecord, AgentStatus, RolePreset, WorkspaceMode};
+use super::workers::{WorkerRegistry, now_epoch_ms};
+use crate::domain::agent::{AgentInfo, AgentStatus, RolePreset, WorkspaceMode};
 use crate::domain::error::DomainError;
 use crate::domain::ids::{AgentId, WorkerToken};
 use crate::ports::error::AppError;
@@ -14,15 +14,12 @@ use crate::ports::workspace::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::turns::TurnService;
-
 pub struct WorkspaceService {
     pub(super) access: super::workspace_access::WorkspaceAccess,
     pub(super) config: OrchestratorConfig,
     pub(super) runtime: Arc<dyn AgentRuntime>,
     pub(super) profiles: Arc<dyn ProfileCatalog>,
     pub(super) registry: Arc<WorkerRegistry>,
-    pub(super) turns: Arc<TurnService>,
     pub(super) callbacks: Arc<dyn RuntimeEventSink>,
     pub(super) workspaces: Arc<dyn WorkspaceManager>,
 }
@@ -79,11 +76,7 @@ impl WorkspaceService {
                 .into());
             }
             let attachment = self.access.attach(builder_id)?;
-            let builder = self
-                .registry
-                .repo
-                .get_agent(builder_id)?
-                .ok_or_else(|| DomainError::AgentNotFound(builder_id.clone()))?;
+            let builder = self.registry.agent(builder_id)?;
             if builder.status() == AgentStatus::Spawning {
                 return Err(DomainError::AgentBusy(builder_id.clone()).into());
             }
@@ -152,38 +145,26 @@ impl WorkspaceService {
             },
         };
 
-        let mut record = AgentRecord::from_state(
-            crate::domain::agent::AgentInfo {
-                id: agent_id.clone(),
-                name: req.name.clone(),
-                profile_id: profile.id.clone(),
-                role: req.role,
-                group_id: req.group_id,
-                workspace_mode: provisioned.mode,
-                worktree_of: req.worktree_of,
-                repo_root: provisioned.repo_root.clone(),
-                cwd: provisioned.cwd.clone(),
-                worktree_branch: provisioned.worktree_branch.clone(),
-                acp_session_id: None,
-                created_at_epoch_ms: now_epoch_ms(),
-            },
-            AgentStatus::Spawning,
-        );
+        let mut info = AgentInfo {
+            id: agent_id.clone(),
+            name: req.name.clone(),
+            profile_id: profile.id.clone(),
+            role: req.role,
+            group_id: req.group_id,
+            workspace_mode: provisioned.mode,
+            worktree_of: req.worktree_of,
+            repo_root: provisioned.repo_root.clone(),
+            cwd: provisioned.cwd.clone(),
+            worktree_branch: provisioned.worktree_branch.clone(),
+            acp_session_id: None,
+            created_at_epoch_ms: now_epoch_ms(),
+        };
         let sink: Arc<dyn RuntimeEventSink> = self.callbacks.clone();
         let launch = async {
-            self.registry.repo.upsert_agent(&record)?;
-            self.registry.events.transition(&agent_id);
+            self.registry.record_spawning(&info)?;
             let session = self.runtime.spawn_session(spec, sink).await?;
-            record.info.acp_session_id = Some(session.acp_session_id().to_owned());
-            record.transition_to(AgentStatus::Idle)?;
             self.registry
-                .publish(LiveWorker::new(
-                    record.clone(),
-                    provisioned.clone(),
-                    attachment,
-                    worker_token,
-                    session.clone(),
-                ))
+                .publish(&mut info, attachment, worker_token, session.clone())
                 .await?;
             Ok(session.acp_session_id().to_owned())
         };
@@ -191,26 +172,22 @@ impl WorkspaceService {
             Ok(id) => id,
             Err(error) => {
                 let cleanup = self.workspaces.cleanup(&provisioned).await;
-                record.transition_to(AgentStatus::Failed)?;
-                self.registry.repo.upsert_agent(&record)?;
-                self.registry.events.transition(&agent_id);
+                self.registry.fail_spawn(info)?;
                 cleanup
                     .map_err(|e| AppError::Workspace(format!("{error}; rollback failed: {e}")))?;
                 return Err(error);
             }
         };
         let summary = SpawnedAgentSummary {
-            agent_id: agent_id.clone(),
-            name: record.info.name.clone(),
-            profile: record.info.profile_id.clone(),
-            role: record.info.role,
-            workspace_mode: record.info.workspace_mode,
-            cwd: record.info.cwd.clone(),
-            worktree_branch: record.info.worktree_branch.clone(),
+            agent_id,
+            name: info.name,
+            profile: info.profile_id,
+            role: info.role,
+            workspace_mode: info.workspace_mode,
+            cwd: info.cwd,
+            worktree_branch: info.worktree_branch,
             acp_session_id,
         };
-
-        self.registry.events.transition(&agent_id);
 
         Ok(summary)
     }
@@ -234,11 +211,7 @@ impl WorkspaceService {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError> {
-        let record = self
-            .registry
-            .repo
-            .get_agent(agent_id)?
-            .ok_or_else(|| DomainError::AgentNotFound(agent_id.clone()))?;
+        let record = self.registry.agent(agent_id)?;
         if record.status() == AgentStatus::Spawning {
             return Err(DomainError::AgentBusy(agent_id.clone()).into());
         }
@@ -259,29 +232,15 @@ impl WorkspaceService {
             ));
         }
         if cleanup {
-            let attached = {
-                let workers = self.registry.workers();
-                let mut attached = Vec::new();
-                for (id, worker) in workers.iter() {
-                    let borrows_workspace =
-                        worker.record.info.worktree_of.as_ref() == Some(agent_id);
-                    if (borrows_workspace || id == agent_id) && worker.active_task_id.is_some() {
-                        return Err(DomainError::AgentBusy(id.clone()).into());
-                    }
-                    if borrows_workspace {
-                        attached.push(id.clone());
-                    }
-                }
-                attached
-            };
+            let attached = self.registry.attached_sessions(agent_id)?;
             for id in attached {
-                self.turns.stop_worker(&id, true).await?;
+                self.registry.close_idle(&id).await?;
             }
         }
         // Excludes a new attachment, including one still in its ACP handshake.
         let _access = self.access.merge(agent_id)?;
         if cleanup {
-            self.turns.stop_worker(agent_id, true).await?;
+            self.registry.close_idle(agent_id).await?;
         }
         self.workspaces
             .merge_or_discard(&workspace, strategy, cleanup)

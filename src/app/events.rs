@@ -17,6 +17,13 @@ struct EventHistory {
     agents: HashMap<AgentId, AgentSequence>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EventCursor {
+    Expired,
+    Changed,
+    Current,
+}
+
 pub struct EventClock {
     started: u64,
     state: Mutex<EventHistory>,
@@ -43,8 +50,22 @@ impl EventClock {
         })
     }
 
-    pub fn predates_daemon(&self, seq: u64) -> bool {
-        seq < self.started
+    pub(super) fn cursor_for<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a AgentId>,
+        snapshot_seq: u64,
+        baseline: u64,
+        activity: bool,
+    ) -> EventCursor {
+        if baseline > snapshot_seq || baseline < self.started {
+            return EventCursor::Expired;
+        }
+        let last = self.last_for(ids, activity);
+        if last > baseline && last <= snapshot_seq {
+            EventCursor::Changed
+        } else {
+            EventCursor::Current
+        }
     }
 
     pub fn transition(&self, id: &AgentId) {
@@ -91,7 +112,7 @@ impl EventClock {
         }
     }
 
-    pub fn last_for<'a>(&self, ids: impl Iterator<Item = &'a AgentId>, activity: bool) -> u64 {
+    fn last_for<'a>(&self, ids: impl Iterator<Item = &'a AgentId>, activity: bool) -> u64 {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ids.filter_map(|id| state.agents.get(id))
             .map(|s| if activity { s.activity } else { s.transition })

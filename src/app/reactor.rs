@@ -95,8 +95,11 @@ pub struct PendingInterruptTicket {
 
 impl PendingInterruptTicket {
     pub async fn wait(mut self) -> Option<InterruptResolution> {
-        let rx = self.receiver.take()?;
-        rx.await.ok()
+        self.receive().await
+    }
+
+    pub(super) async fn receive(&mut self) -> Option<InterruptResolution> {
+        self.receiver.take()?.await.ok()
     }
 }
 

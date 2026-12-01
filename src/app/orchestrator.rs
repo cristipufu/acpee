@@ -1,8 +1,8 @@
 use super::callbacks::WorkerCallbacks;
 pub use super::commands::*;
 use super::{
-    permissions::PermissionService, reactor::InterruptReactor, status::StatusService,
-    turns::TurnService, workers::WorkerRegistry, workspaces::WorkspaceService,
+    permissions::PermissionService, status::StatusService, turns::TurnService,
+    workers::WorkerRegistry, workspaces::WorkspaceService,
 };
 use crate::ports::{
     profiles::ProfileCatalog, repository::StateRepository, runtime::AgentRuntime,
@@ -30,7 +30,6 @@ impl OrchestratorService {
         let registry = WorkerRegistry::new(repo.clone());
         let permissions = Arc::new(PermissionService {
             registry: registry.clone(),
-            reactor: Arc::new(InterruptReactor::new()),
         });
         let status = Arc::new(StatusService {
             registry: registry.clone(),
@@ -38,15 +37,9 @@ impl OrchestratorService {
         });
         let turns = Arc::new(TurnService {
             registry: registry.clone(),
-            permissions: permissions.clone(),
             status: status.clone(),
         });
-        let callbacks = Arc::new(WorkerCallbacks {
-            registry: Arc::downgrade(&registry),
-            permissions: Arc::downgrade(&permissions),
-            turns: Arc::downgrade(&turns),
-            repo,
-        });
+        let callbacks = Arc::new(WorkerCallbacks::new(&registry, &permissions, repo));
         let workspaces = Arc::new(WorkspaceService {
             access: Default::default(),
             registry,
@@ -55,7 +48,6 @@ impl OrchestratorService {
             workspaces,
             profiles,
             callbacks,
-            turns: turns.clone(),
         });
         Arc::new(Self {
             turns,

@@ -109,17 +109,31 @@ acpee profiles
 
 ## Running a coordinator
 
-Attach `acpee stdio` to the coordinator session. To create a workspace, supply an absolute `repo_root`. To start a reviewer, pass `role: "reviewer"` and `worktree_of` with the builder’s `agent_id`. The new harness inherits the builder’s working directory. Results follow input order. Each successful entry has an `agent_id`, and each failed entry has its `name`, `profile`, and `error`. A failing handshake or model override rolls back a newly provisioned workspace. A failed reviewer launch leaves the builder’s worktree intact.
+### Build, review, and merge
 
-Auto-start chooses an available loopback port. Direct HTTP clients read `bind` and `coordinator_token` from `daemon.json` in the state directory and send the token as an HTTP bearer on `/mcp/coordinator` and `/v1/status`. The stdio shim and CLI handle this automatically. Keep the state directory private to your OS account. The discovery file uses mode 0600 on Unix. A process running as the same user with filesystem access can read it.
+1. **Connect.** Add `acpee stdio` to the coordinator’s MCP servers. It starts and authenticates to the local daemon.
+2. **Build.** Call `spawn_agents` with `role: "builder"` and an absolute `repo_root`. Send instructions to its `agent_id` with `dispatch_prompts`.
+3. **Review.** Spawn a fresh harness with `role: "reviewer"` and `worktree_of` set to the builder’s ID. It reads the same files. Answer worker questions with `resolve_interrupt`.
+4. **Merge.** Call `merge_worktree` on the builder. Merge and cherry-pick require a `git_worktree`. Cleanup closes idle attached sessions.
 
-For a Graveyard-style worker card, poll `GET /v1/status`. Each agent includes its latest thought, assistant line, current tool title, plan summary, and pending interrupt. Tasks carry a short prompt preview. Use `inspect_agent` for full task prompts, the transcript, recent stderr, findings, and changed filenames. Call `merge_worktree` on the builder after review. Cleanup closes idle attached sessions. Only a `git_worktree` workspace supports merge or cherry-pick.
+Batch results follow input order. Each entry contains an `agent_id` or its name, profile, and error. Failed launches roll back newly provisioned workspaces. A failed reviewer launch preserves the builder’s worktree.
 
-By default `await_events` waits for the next state transition, including when all agents are already idle. Set `wake_on` to `interrupt_or_all_done` for a coordinator turn barrier that can return an already-pending interrupt or completed turn. Pass a snapshot's `seq` as `since_seq` to wait for a fresh matching event. UI clients can use `any_activity` to receive transcript and plan updates coalesced over 100 ms.
+### Watch workers
 
-The permission policy acts on ACP `session/request_permission` messages. Build and test commands such as `cargo test` require coordinator review. Session approval remembers the exact declared command, tool kind, and locations. acpee answers each approved invocation using the harness's one-time option. Tier 3 requires a human decision through an MCP host that supports form elicitation and multi-round requests. The worker stays paused if the host cannot complete the form. The coordinator can reject or cancel it.
+| Goal | Tool or setting |
+| --- | --- |
+| See the group | `acpee status` or `GET /v1/status` shows recent activity, current tools, plans, pending interrupts, and task previews. |
+| Inspect one worker | `inspect_agent` returns full prompts, transcript, recent stderr, findings, and changed filenames. |
+| Wait for progress | `await_events` waits for the next transition, even when idle. Pass the last `seq` as `since_seq` to wait for a newer event. |
+| Wait for input or completion | `wake_on: "interrupt_or_all_done"` returns immediately for a pending interrupt or a group that has finished. |
+| Update a live UI | `wake_on: "any_activity"` includes transcript and plan updates, coalesced over 100 ms. |
 
-Workers receive an allowlisted environment with OS paths, locale, and profile-specific configuration and authentication variables. Multi-provider harnesses can use their own stored credentials. On restart the daemon checks recorded process identities, reconciles unfinished tasks and agents as failed, cancels pending interrupts, and preserves worktrees. Live transcript previews and stderr are in memory. Terminal task history is retained for 30 days.
+### Permissions and daemon state
+
+- **Approvals.** ACP requests for commands such as `cargo test` require coordinator review. Session approval covers the exact command, tool kind, and locations. Each invocation gets a one-time approval. High-impact requests stay paused for human confirmation through a multi-round MCP form, rejection, or cancellation.
+- **Direct HTTP.** Read the loopback address (`bind`) and `coordinator_token` from `daemon.json`. Send the bearer token on `/mcp/coordinator` and `/v1/status`. Keep the state directory private. The discovery file uses mode `0600` on Unix.
+- **Workers.** The environment allowlist includes OS paths, locale, and profile-specific credentials and configuration. Harnesses can also use their stored credentials.
+- **Restart.** The daemon checks process identities, marks unfinished work failed, cancels pending interrupts, and preserves worktrees. Previews and stderr live in memory. Terminal tasks are retained for 30 days.
 
 ## License
 
