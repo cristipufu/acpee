@@ -144,18 +144,20 @@ impl WorkspaceService {
 
     async fn rollback_spawn(&self, id: &AgentId) -> Result<(), AppError> {
         let info = self.registry.agent(id)?.info;
+        let workspace = ProvisionedWorkspace {
+            agent_name: Some(info.name),
+            mode: info.workspace_mode,
+            owned: info.workspace_owned,
+            base: info.workspace_base,
+            repo_root: info.repo_root,
+            cwd: info.cwd,
+            worktree_branch: info.worktree_branch,
+        };
+        let saved = self.workspaces.preserve_before_stop(&workspace).await;
+        // A disconnected coordinator still relinquishes its process on backup failure.
         self.registry.kill(id).await?;
-        self.workspaces
-            .rollback(&ProvisionedWorkspace {
-                agent_name: Some(info.name),
-                mode: info.workspace_mode,
-                owned: info.workspace_owned,
-                base: info.workspace_base,
-                repo_root: info.repo_root,
-                cwd: info.cwd,
-                worktree_branch: info.worktree_branch,
-            })
-            .await?;
+        saved?;
+        self.workspaces.rollback(&workspace).await?;
         self.registry.forget_spawn(id)
     }
 
