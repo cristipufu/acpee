@@ -13,6 +13,7 @@
 
 <p align="center">
   <a href="#why-acpee">Why acpee</a> ·
+  <a href="#claude-code-setup">Claude Code setup</a> ·
   <a href="#architecture-highlights">Architecture</a> ·
   <a href="#supported-coding-agent-harnesses">Harnesses</a> ·
   <a href="#mcp-tool-surface">MCP Tools</a> ·
@@ -31,6 +32,26 @@ Existing multi-model MCP servers either call raw LLM APIs without a real coding 
 1. **Builder ⇒ Reviewer Pipelines**: Have Codex implement a feature inside an isolated `git worktree`, then start Claude or Antigravity (`agy`) as a fresh `reviewer` in that same worktree. The reviewer reads the edited and untracked files directly.
 2. **Orchestrator ⇒ Fan-Out Builders ⇒ Reviewers**: Spawn parallel builders across isolated git worktrees, multiplex live questions and sandbox approvals through `await_events`, pair reviewers, and merge verified branches cleanly.
 3. **Orchestrator ⇒ Refactor Advisors ⇒ Aggregate Findings**: Request architecture/security audits across `agy`, `claude`, `codex`, and `grok` concurrently with zero workspace duplication and schema-validated JSON output.
+
+---
+
+## Claude Code setup
+
+To use Claude Code as the coordinator, [install acpee](#cli-usage) and add this entry to `.mcp.json` in your project root.
+
+```json
+{
+  "mcpServers": {
+    "acpee": {
+      "type": "stdio",
+      "command": "acpee",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+Open Claude Code in that project, approve the server when prompted, and run `/mcp` to check that `acpee` is connected.
 
 ---
 
