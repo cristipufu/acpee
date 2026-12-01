@@ -30,7 +30,7 @@ pub struct ReportInput(
 pub struct AskCoordinatorParams {
     /// Specific architectural, scope, or requirements question for the parent Coordinator. Keep concise and self-contained.
     pub question: String,
-    /// Optional suggested options (e.g. `["Use Redis session store", "Use stateless JWT"]`) to help the Coordinator answer quickly.
+    /// Suggested answers, e.g. `["Keep the public API", "Rename the method"]`. Omit or pass [] for an open-ended question. The coordinator replies with free text in either case.
     #[serde(default)]
     pub choices: Vec<String>,
     /// Optional file paths, trade-off notes, or code snippet giving the Coordinator enough context to decide without re-reading the repo.

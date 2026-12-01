@@ -10,7 +10,7 @@ use crate::infra::profile_catalog::StaticProfileCatalog;
 use crate::infra::sqlite_repo::SqliteStateRepository;
 use crate::ports::error::AppError;
 use crate::ports::repository::StateRepository;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -179,20 +179,36 @@ struct StatusResponse {
     orphans: Vec<PathBuf>,
 }
 
+#[derive(Deserialize, Default)]
+struct StatusQuery {
+    #[serde(default)]
+    all: bool,
+}
+
 async fn status_handler(
     State(state): State<DaemonHttpState>,
-) -> Result<Json<StatusResponse>, StatusCode> {
-    state
-        .orchestrator
-        .status
-        .snapshot(None, None)
-        .map(|snapshot| {
-            Json(StatusResponse {
-                snapshot,
-                orphans: state.orphans.as_ref().clone(),
-            })
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let view = state
+            .orchestrator
+            .status
+            .status_snapshot(query.all)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut report = serde_json::to_value(StatusResponse {
+            snapshot: view.snapshot,
+            orphans: state.orphans.as_ref().clone(),
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        super::status::project(
+            &mut report,
+            query.all,
+            Some((view.agent_count, view.task_count)),
+        );
+        Ok(Json(report))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppError> {

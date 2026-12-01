@@ -12,9 +12,9 @@ use std::path::PathBuf;
 #[schemars(rename = "MergeStrategy")]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MergeStrategyDto {
-    /// Auto-snapshots any uncommitted worktree edits onto `acpee/<agent_id>` and merges into `repo_root`'s current branch with `git merge --no-ff`. Aborts cleanly and preserves the worktree if conflicts occur.
+    /// Commits uncommitted edits on the worktree branch and merges into `repo_root`'s current branch with `git merge --no-ff`. Aborts cleanly and preserves the worktree if conflicts occur.
     MergeNoFf,
-    /// Auto-snapshots uncommitted worktree edits and cherry-picks the commit onto `repo_root`'s current branch. Aborts cleanly on conflict.
+    /// Commits uncommitted edits and cherry-picks the branch tip onto `repo_root`'s current branch. Aborts cleanly on conflict.
     CherryPick,
     /// Skips integration. With cleanup, saves dirty files to a backup ref and removes the owned workspace and temporary branch.
     Discard,

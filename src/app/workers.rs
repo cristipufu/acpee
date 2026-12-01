@@ -6,7 +6,7 @@ use super::activity::{MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_ITEMS, WorkerActivity
 use super::commands::DispatchedTaskSummary;
 use super::events::{EventClock, EventCursor};
 use super::reactor::{InterruptReactor, PendingInterruptTicket};
-use super::views::{AgentInspection, AwaitEventsSnapshot};
+use super::views::{ActivityPreview, AgentInspection, AwaitEventsSnapshot, StatusSnapshot};
 use crate::domain::agent::{
     AgentInfo, AgentRecord, AgentStatus, ModelSelection, StructuredReport, TranscriptEntry,
     TranscriptKind,
@@ -32,7 +32,6 @@ struct LiveWorker {
     transcript: ByteBoundedRing<TranscriptEntry>,
     latest_plan: Option<String>,
     latest_report: Option<StructuredReport>,
-    activity: WorkerActivity,
 }
 
 impl LiveWorker {
@@ -51,7 +50,6 @@ impl LiveWorker {
             transcript: ByteBoundedRing::new(MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_BYTES),
             latest_plan: None,
             latest_report: None,
-            activity: WorkerActivity::default(),
         }
     }
 
@@ -73,7 +71,6 @@ impl LiveWorker {
         self.active_task_id = Some(task.id.clone());
         self.latest_plan = None;
         self.latest_report = None;
-        self.activity = WorkerActivity::default();
         self.transcript.push(TranscriptEntry {
             kind: TranscriptKind::Prompt,
             text: task.prompt,
@@ -108,6 +105,7 @@ pub(super) struct WorkerRegistry {
     interrupts: InterruptReactor,
     lifecycle: Mutex<()>,
     workers: Mutex<HashMap<AgentId, LiveWorker>>,
+    activity: Mutex<HashMap<AgentId, WorkerActivity>>,
 }
 
 impl WorkerRegistry {
@@ -118,12 +116,25 @@ impl WorkerRegistry {
             interrupts: InterruptReactor::new(),
             lifecycle: Mutex::default(),
             workers: Mutex::default(),
+            activity: Mutex::default(),
         })
     }
 
     fn workers(&self) -> MutexGuard<'_, HashMap<AgentId, LiveWorker>> {
         self.workers.lock().unwrap_or_else(|e| e.into_inner())
     }
+    // Display state has its own short critical sections. Status readers never
+    // need the live session map or lifecycle lock.
+    fn activity(&self) -> MutexGuard<'_, HashMap<AgentId, WorkerActivity>> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn preview(&self, id: &AgentId) -> ActivityPreview {
+        self.activity()
+            .get(id)
+            .map(|a| a.preview().clone())
+            .unwrap_or_default()
+    }
+
     fn lifecycle(&self) -> MutexGuard<'_, ()> {
         self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -232,6 +243,7 @@ impl WorkerRegistry {
             .get_mut(id)
             .ok_or_else(|| DomainError::AgentNotFound(id.clone()))?;
         let task_id = worker.begin_turn(self.repo.as_ref(), prompt)?;
+        self.activity().remove(id);
         self.events.transition(id);
         Ok((task_id, worker.session.clone()))
     }
@@ -257,7 +269,9 @@ impl WorkerRegistry {
             };
             history::save_turn(self.repo.as_ref(), &mut worker.record, status, &task, None)?;
             worker.active_task_id = None;
-            worker.activity.finish_turn();
+            if let Some(activity) = self.activity().get_mut(id) {
+                activity.finish_turn();
+            }
         } else {
             self.repo.upsert_task(&task)?;
         }
@@ -350,6 +364,7 @@ impl WorkerRegistry {
             self.events.settled(id);
             return Err(error);
         }
+        self.activity().remove(id);
         worker.end_session(self.repo.as_ref(), AgentStatus::Terminated)?;
         self.events.settled(id);
         Ok(())
@@ -377,7 +392,9 @@ impl WorkerRegistry {
     pub(super) async fn shutdown_all(&self) {
         let workers = {
             let _lifecycle = self.lifecycle();
-            std::mem::take(&mut *self.workers())
+            let mut workers = self.workers();
+            self.activity().clear();
+            std::mem::take(&mut *workers)
         };
         for (id, mut worker) in workers {
             {
@@ -436,15 +453,19 @@ impl WorkerRegistry {
         session
     }
 
-    fn update_activity(&self, id: &AgentId, update: impl FnOnce(&mut LiveWorker)) {
+    fn update_activity(
+        &self,
+        id: &AgentId,
+        update: impl FnOnce(&mut LiveWorker, &mut WorkerActivity),
+    ) {
         if let Some(worker) = self.workers().get_mut(id) {
-            update(worker);
+            update(worker, self.activity().entry(id.clone()).or_default());
             self.events.activity(id);
         }
     }
     pub(super) fn note_transcript(&self, id: &AgentId, entry: TranscriptEntry) {
-        self.update_activity(id, |worker| {
-            worker.activity.update(&entry);
+        self.update_activity(id, |worker, activity| {
+            activity.update(&entry);
             worker.transcript.push(entry);
         });
     }
@@ -455,13 +476,13 @@ impl WorkerRegistry {
         title: Option<&str>,
         finished: bool,
     ) {
-        self.update_activity(id, |worker| {
-            worker.activity.update_tool(tool_id, title, finished)
+        self.update_activity(id, |_, activity| {
+            activity.update_tool(tool_id, title, finished)
         });
     }
     pub(super) fn note_plan(&self, id: &AgentId, plan: String) {
-        self.update_activity(id, |worker| {
-            worker.activity.update_plan(&plan);
+        self.update_activity(id, |worker, activity| {
+            activity.update_plan(&plan);
             worker.latest_plan = Some(plan);
         });
     }
@@ -604,13 +625,27 @@ impl WorkerRegistry {
         since_seq: Option<u64>,
     ) -> Result<AwaitEventsSnapshot, AppError> {
         let _lifecycle = self.lifecycle();
-        let workers = self.workers();
         let seq = *self.events.subscribe(true).borrow();
         history::snapshot(self.repo.as_ref(), seq, since_seq, ids, group, |id| {
-            workers
-                .get(id)
-                .map(|w| w.activity.preview().clone())
-                .unwrap_or_default()
+            self.preview(id)
+        })
+    }
+
+    pub(super) fn status_snapshot(&self, all: bool) -> Result<StatusSnapshot, AppError> {
+        // Read the cursor first so a subsequent await cannot skip a transition
+        // committed while this independent WAL snapshot was being assembled.
+        let seq = *self.events.subscribe(true).borrow();
+        let rows = self.repo.status_records(all)?;
+        Ok(StatusSnapshot {
+            snapshot: history::cards(
+                seq,
+                rows.agents,
+                rows.tasks,
+                rows.pending_interrupts,
+                |id| self.preview(id),
+            ),
+            agent_count: rows.agent_count,
+            task_count: rows.task_count,
         })
     }
 
@@ -624,9 +659,7 @@ impl WorkerRegistry {
         };
         Ok(AgentInspection {
             agent,
-            activity: live
-                .map(|w| w.activity.preview().clone())
-                .unwrap_or_default(),
+            activity: self.preview(id),
             plan: live.and_then(|w| w.latest_plan.clone()),
             latest_report: live.and_then(|w| w.latest_report.clone()),
             stderr_tail: live.map(|w| w.session.stderr_tail()).unwrap_or_default(),

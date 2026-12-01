@@ -185,7 +185,14 @@ pub(super) async fn exercise() -> Result<()> {
         .write_all(format!("{call}\n").as_bytes())
         .await?;
     wait_for(|| fs::read_dir(&locks).is_ok_and(|d| d.count() >= 6)).await?;
+    let started = std::time::Instant::now();
     let snapshot = status(&f).await?;
+    let elapsed = started.elapsed();
+    ensure!(
+        elapsed < Duration::from_millis(200),
+        "CLI status during blocked git checkout took {elapsed:?}"
+    );
+    eprintln!("CLI status with five spawning builders and three blocked checkouts: {elapsed:?}");
     let agents = snapshot["agents"].as_array().context("agents")?;
     ensure!(
         agents.len() == 5 && agents.iter().all(|a| a["status"] == "spawning"),

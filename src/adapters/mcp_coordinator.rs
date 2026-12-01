@@ -32,7 +32,7 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
    - Call `list_profiles` for harness availability or pass profile and optional model to discover supported effort values.
    - Spawn a builder with an absolute repo_root. Use its returned agent_id as worktree_of when spawning a fresh reviewer harness.
    - Call `dispatch_prompts` targeting the builder with `wait_mode: \"until_interrupt_or_done\"`.
-   - If the builder pauses (`status: \"input_required\"` / `pending_interrupt`), call `resolve_interrupt` and then `await_events` until the builder reaches `status: \"completed\"`.
+   - If the task returns a pending_interrupt, call `resolve_interrupt`, then `await_events` on that agent with `wake_on: \"interrupt_or_all_done\"`. On success the task is `completed` and the builder is `idle`.
    - Ask the reviewer to inspect files in its working directory and call `submit_structured_output`.
    - If `outcome.structured_report.verdict == \"changes_requested\"`, send the reviewer's findings back to the same `builder` (`dispatch_prompts` reuses its multi-turn ACP session!). Once approved, call `merge_worktree` (`strategy: \"merge_no_ff\"`, `cleanup: true`).
 
@@ -41,6 +41,7 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
    - Call `dispatch_prompts` for all builders in a single call with `wait_mode: \"async\"`.
    - Loop on `await_events(group_id, wake_on: \"interrupt_or_all_done\")`: whenever `pending_interrupts` is non-empty, resolve each interrupt with `resolve_interrupt` and call `await_events` again until every builder is `idle`.
    - Spawn a reviewer on each builder with `worktree_of`. After review, land the verified worktree via `merge_worktree`.
+   - For a rolling pool, use `interrupt_or_any_done` to refill one slot at a time. Pass the last returned `seq` as `since_seq` on the next wait.
 
 3. **Multi-Harness Refactor / Security Advisors => Aggregate Findings**
    - Call `spawn_agents` with multiple `role: \"advisor\"` workers across distinct harnesses (e.g. `agy`, `claude`, `codex`, `grok`) sharing a `group_id`. Advisors use the shared repository by default. Give them review instructions.
@@ -55,9 +56,9 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
 pub struct ListProfilesParams {
     /// Installed profile ID to query for live model and reasoning-effort choices. Omit for a quick inventory.
     pub profile: Option<String>,
-    /// Optional model value for the selected profile. Returns the effort choices available for that model.
+    /// With profile, pass a model choice's value to discover which reasoning efforts that model supports.
     pub model: Option<String>,
-    /// Optional absolute project root to include project-specific harness configuration. Defaults to a temporary directory.
+    /// With profile, pass an absolute project root to include its harness configuration during discovery. Defaults to a temporary directory.
     pub repo_root: Option<std::path::PathBuf>,
 }
 
@@ -95,17 +96,17 @@ pub struct AwaitEventsParams {
     #[serde_as(as = "Option<Vec<JsonModel>>")]
     #[schemars(with = "Option<Vec<String>>")]
     pub agent_ids: Option<Vec<AgentId>>,
-    /// Optional cohort `group_id` assigned during `spawn_agents` to watch an entire parallel fan-out batch.
+    /// Watch workers given this group_id in spawn_agents. If agent_ids is also supplied, both filters must match.
     #[serde(default)]
     #[serde_as(as = "Option<JsonModel>")]
     #[schemars(with = "Option<String>")]
     pub group_id: Option<GroupId>,
-    /// Wakeup condition: `"interrupt_or_all_done"` (recommended — returns as soon as any watched agent needs `resolve_interrupt` OR all watched agents finish) or `"any_event"` (returns on the next single state change).
+    /// any_event (default) waits for a state transition. For rolling pools, interrupt_or_any_done wakes on a pending interrupt, any watched task completing, failing or being cancelled, or a worker exiting. For a batch, interrupt_or_all_done waits for an interrupt or all watched work to settle. For live progress, any_activity also wakes on coalesced transcript, tool and plan updates.
     #[serde(default)]
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "crate::wire::WakeConditionDto")]
     pub wake_on: WakeCondition,
-    /// Return after a matching event newer than this sequence. Older settled tasks contain only id, agent_id, status and outcome_chars. Use inspect_agent for their full outcomes.
+    /// Pass the previous snapshot's seq to wait for a fresh matching event. Only tasks settled since that cursor include their full outcome. Older settled tasks carry id, agent_id, status and outcome_chars. Omit for a full snapshot, or use inspect_agent to retrieve an older outcome.
     #[serde(default)]
     pub since_seq: Option<u64>,
     /// Maximum seconds to wait before returning a snapshot with `timed_out: true` (clamped between 1 and 600; defaults to 60). If `timed_out: true` while agents are still `running_turn`, simply call `await_events` again.
@@ -221,15 +222,15 @@ const fn default_true() -> bool {
 #[serde_as]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MergeWorktreeParams {
-    /// Target `agent_id` of a `git_worktree` builder whose changes have been verified.
+    /// Pass the original worker's agent_id. For a builder with an attached reviewer, use the builder's ID.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "String")]
     pub agent_id: AgentId,
-    /// Integration strategy: `"merge_no_ff"` (recommended — commits dirty worktree state onto `acpee/<agent_id>` and merges into `repo_root`), `"cherry_pick"`, or `"discard"` (skip integration and back up dirty files during cleanup). If a conflict occurs, the merge is aborted cleanly and the builder's worktree is preserved.
+    /// merge_no_ff merges the worktree branch into repo_root's current branch. cherry_pick applies only the branch tip. Both first commit dirty files on the worktree branch. discard skips integration and, with cleanup enabled, can delete the owned branch even if it has unmerged commits.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "crate::wire::MergeStrategyDto")]
     pub strategy: MergeStrategy,
-    /// Whether to terminate the builder session and remove its temporary git worktree + branch after a successful merge/discard (defaults to `true`).
+    /// Defaults to true. Close the idle worker and attached sessions, then remove the owned worktree or clone after integration or discard. On discard, acpee backs up tracked edits and non-ignored new files under `refs/acpee-backup/<agent_id>` before removal. Caller-owned paths and branches stay in place (removes is "nothing"). Pass false to keep sessions and workspace.
     #[serde(default = "default_true")]
     pub cleanup: bool,
 }
@@ -287,7 +288,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "spawn_agents",
         title = "Spawn ACP Sub-Agents",
-        description = "Launch one or more stateful ACP coding agent sessions (`builder`, `reviewer`, `advisor`, or `custom`). Builders automatically get isolated `git_worktree` branches so parallel workers never overwrite each other. Set model and effort independently per worker using values from list_profiles. Set worktree_of to the builder ID to launch a reviewer in that directory. All roles use the same harness permissions. Returns one result per input, containing an agent_id or error. Automatically injects loopback MCP tools (`ask_coordinator`, `submit_structured_output`) into every spawned session.",
+        description = "Start ACP workers. Give a builder repo_root for a new worktree, use workspace_path for a caller-prepared directory, or give a reviewer the builder's agent_id as worktree_of. Each worker can ask the coordinator questions. Results follow input order. An agent_id means the worker started. A top-level error on an entry means that worker failed. Read seed separately for cache preparation. On success, seed contains files, bytes (logical size), reflinked (file count) and millis. Otherwise read seed.skipped or seed.error. A worker can start with a cold cache after a seed error.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -354,7 +355,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "await_events",
         title = "Await Sub-Agent Events & Interrupts",
-        description = "Multiplexed event barrier across running workers (filtered by `agent_ids` or `group_id`). With `wake_on: \"interrupt_or_all_done\"`, blocks until EITHER any worker pauses with a `pending_interrupt` (`permission_request` or `worker_question`) OR all watched workers finish their turns (`completed` / `failed`). For rolling pools, use `interrupt_or_any_done` to refill one slot as soon as a task settles or a worker exits. Pass the previous seq as since_seq to receive each new full outcome once. Older settled tasks contain id, agent_id, status and outcome_chars. Fetch full task outcomes with inspect_agent. Omitting since_seq returns the full snapshot, including structured_report and pending_interrupts.",
+        description = "Wait for watched work and return agents, tasks, pending_interrupts and a seq cursor. Use interrupt_or_any_done to refill a rolling pool or interrupt_or_all_done to wait for a batch. Resolve pending interrupts with resolve_interrupt. Pass the returned seq as since_seq on the next wait to avoid repeating full outcomes. Retrieve an older task's full outcome with inspect_agent on its agent_id.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -443,7 +444,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "inspect_agent",
         title = "Inspect Sub-Agent Activity, Plan & Transcript",
-        description = "Read on-demand diagnostics for a worker without flooding regular event responses: returns agent status, current tool, pending interrupt, `files_changed`, latest ACP execution `plan`, `latest_report` (`StructuredReport`), and the last `transcript_limit` streamed messages/tool calls.",
+        description = "Inspect one worker's activity, pending interrupt, latest structured report, plan, transcript tail and recent stderr. The tasks array includes full prompts and outcomes. Match a task by id to recover an outcome summarized by await_events. Set include_files to list changed filenames.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -475,7 +476,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "merge_worktree",
         title = "Merge or Discard Builder Git Worktree",
-        description = "Land or discard a `git_worktree` builder's changes in `repo_root` once review passes. `strategy: \"merge_no_ff\"` auto-commits any uncommitted worktree files onto `acpee/<agent_id>` and merges into `repo_root` (if a conflict occurs, the merge is aborted cleanly and the builder's worktree is preserved for manual or agent conflict resolution). `cleanup: true` (default) shuts down idle attached sessions and the builder, then removes the temporary worktree + branch.",
+        description = "Land reviewed changes from a separate registered git worktree on its original branch, including one supplied via workspace_path. A conflict preserves the worktree. Use discard to skip integration. The result's removes field indicates whether cleanup removed a worktree, a clone, or nothing.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

@@ -82,6 +82,13 @@ impl StatusService {
         }
     }
 
+    pub fn status_snapshot(
+        &self,
+        all: bool,
+    ) -> Result<crate::app::views::StatusSnapshot, AppError> {
+        self.registry.status_snapshot(all)
+    }
+
     pub fn snapshot(
         &self,
         ids: Option<&[AgentId]>,

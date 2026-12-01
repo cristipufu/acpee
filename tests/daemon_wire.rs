@@ -6,6 +6,8 @@ mod lifecycle;
 mod peer;
 #[path = "fixtures/rolling.rs"]
 mod rolling;
+#[path = "fixtures/status.rs"]
+mod status;
 #[path = "fixtures/teardown.rs"]
 mod teardown;
 #[path = "fixtures/wire.rs"]
@@ -590,6 +592,7 @@ async fn main() -> Result<()> {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
         _ => {
+            status::exercise().await.context("status contract")?;
             lifecycle::concurrent_coordinators()
                 .await
                 .context("concurrent coordinators")?;

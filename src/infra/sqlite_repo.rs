@@ -1,17 +1,19 @@
+mod status;
 use crate::domain::agent::{AgentRecord, WorkerProcess};
 use crate::domain::ids::{AgentId, InterruptId, TaskId};
 use crate::domain::interrupt::InterruptRecord;
-use crate::domain::task::{PROMPT_PREVIEW_CHARS, TaskRecord, TaskSummary};
+use crate::domain::task::{TaskRecord, TaskSummary};
 use crate::ports::error::AppError;
 use crate::ports::repository::StateRepository;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// SQLite WAL implementation of [`StateRepository`].
 pub struct SqliteStateRepository {
     conn: Mutex<Connection>,
+    path: PathBuf,
 }
 
 impl SqliteStateRepository {
@@ -29,6 +31,7 @@ impl SqliteStateRepository {
 
         let repo = Self {
             conn: Mutex::new(conn),
+            path: path.to_owned(),
         };
         repo.migrate()?;
         Ok(repo)
@@ -69,6 +72,7 @@ impl SqliteStateRepository {
         };
         Ok(Self {
             conn: Mutex::new(conn),
+            path: path.to_owned(),
         })
     }
 
@@ -79,24 +83,12 @@ impl SqliteStateRepository {
         }
     }
 
-    fn query_records<T>(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<T>, AppError>
-    where
-        crate::wire::JsonModel: for<'de> serde_with::DeserializeAs<'de, T>,
-    {
-        let conn = self.lock_conn();
-        let storage = |e: rusqlite::Error| AppError::Storage(e.to_string());
-        let mut stmt = conn.prepare(sql).map_err(storage)?;
-        stmt.query_map(params, |row| row.get::<_, String>(0))
-            .map_err(storage)?
-            .map(|row| {
-                crate::wire::decode(&row.map_err(storage)?)
-                    .map_err(|e| AppError::Storage(e.to_string()))
-            })
-            .collect()
-    }
-
     fn migrate(&self) -> Result<(), AppError> {
-        self.lock_conn()
+        let mut connection = self.lock_conn();
+        let migration = connection
+            .transaction()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        migration
             .execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS worker_processes (
@@ -126,6 +118,12 @@ impl SqliteStateRepository {
                 );
                 ",
             )
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        migration
+            .execute_batch(include_str!("sqlite_repo/status.sql"))
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        migration
+            .commit()
             .map_err(|e| AppError::Storage(e.to_string()))
     }
 }
@@ -327,20 +325,19 @@ impl StateRepository for SqliteStateRepository {
     }
 
     fn list_task_summaries(&self, since_seq: Option<u64>) -> Result<Vec<TaskSummary>, AppError> {
-        self.query_records(
-            "SELECT CASE WHEN ?2 IS NOT NULL AND status IN ('completed','cancelled','failed')
-                    AND coalesce(json_extract(record_json, '$.settled_seq'), 0) <= ?2
-                THEN json_object('id', id, 'agent_id', agent_id, 'status', status,
-                    'outcome_chars', coalesce(length(json_extract(record_json, '$.outcome')),0))
-                ELSE json_set(json_remove(record_json, '$.prompt', '$.settled_seq'), '$.prompt_preview',
-                    substr(json_extract(record_json, '$.prompt'), 1, ?1))
-                END FROM tasks ORDER BY updated_at_ms DESC",
-            params![PROMPT_PREVIEW_CHARS, since_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX))],
-        )
+        status::task_summaries(&self.lock_conn(), since_seq, true)
+    }
+
+    fn status_records(
+        &self,
+        all: bool,
+    ) -> Result<crate::ports::repository::StatusRecords, AppError> {
+        status::read(&self.path, all)
     }
 
     fn agent_tasks(&self, agent: &AgentId) -> Result<Vec<TaskRecord>, AppError> {
-        self.query_records(
+        status::records(
+            &self.lock_conn(),
             "SELECT record_json FROM tasks WHERE agent_id = ?1 ORDER BY updated_at_ms DESC",
             params![agent.as_str()],
         )
@@ -365,21 +362,7 @@ impl StateRepository for SqliteStateRepository {
     }
 
     fn list_pending_interrupts(&self) -> Result<Vec<InterruptRecord>, AppError> {
-        let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare("SELECT record_json FROM interrupts WHERE status = 'pending' ORDER BY created_at_ms ASC")
-            .map_err(|e| AppError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![], |row| row.get::<_, String>(0))
-            .map_err(|e| AppError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| AppError::Storage(e.to_string()))?;
-            let rec: InterruptRecord =
-                crate::wire::decode(&json).map_err(|e| AppError::Storage(e.to_string()))?;
-            out.push(rec);
-        }
-        Ok(out)
+        status::pending(&self.lock_conn())
     }
 
     fn reconcile_after_crash(&self, now_epoch_ms: i64) -> Result<usize, AppError> {

@@ -154,22 +154,34 @@ pub(super) fn snapshot(
         .into_iter()
         .filter(|i| watched.contains(&i.agent_id))
         .collect();
+    Ok(cards(seq, records, tasks, pending_interrupts, activity))
+}
+
+pub(super) fn cards(
+    seq: u64,
+    records: Vec<AgentRecord>,
+    tasks: Vec<crate::domain::task::TaskSummary>,
+    pending_interrupts: Vec<InterruptRecord>,
+    activity: impl Fn(&AgentId) -> ActivityPreview,
+) -> AwaitEventsSnapshot {
+    let by_agent: HashMap<_, _> = pending_interrupts
+        .iter()
+        .rev()
+        .map(|interrupt| (&interrupt.agent_id, interrupt))
+        .collect();
     let agents = records
         .into_iter()
         .map(|agent| AgentCard {
             activity: activity(&agent.info.id),
-            pending_interrupt: pending_interrupts
-                .iter()
-                .find(|i| i.agent_id == agent.info.id)
-                .cloned(),
+            pending_interrupt: by_agent.get(&agent.info.id).map(|i| (*i).clone()),
             agent,
         })
         .collect();
-    Ok(AwaitEventsSnapshot {
+    AwaitEventsSnapshot {
         seq,
         timed_out: false,
         agents,
         tasks,
         pending_interrupts,
-    })
+    }
 }

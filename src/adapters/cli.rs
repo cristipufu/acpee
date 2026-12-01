@@ -31,7 +31,11 @@ pub enum Command {
         action: DaemonAction,
     },
     /// Show running worker agents, active tasks, and pending interrupts from the daemon.
-    Status,
+    Status {
+        /// Include terminated agents, settled tasks and full task outcomes.
+        #[arg(long)]
+        all: bool,
+    },
     /// Preview or tear down all acpee-owned workers and workspaces, emitting one JSON report.
     Teardown {
         #[arg(long)]
@@ -102,9 +106,7 @@ impl Cli {
 
     pub async fn run(self) -> anyhow::Result<()> {
         use super::daemon_http::run_daemon;
-        use super::stdio_shim::{
-            fetch_daemon_status, run_coordinator_stdio_shim, run_worker_stdio_shim,
-        };
+        use super::stdio_shim::{fetch_status, run_coordinator_stdio_shim, run_worker_stdio_shim};
         use crate::infra::profile_catalog::StaticProfileCatalog;
         let state_dir = resolve_state_dir(self.state_dir);
 
@@ -139,8 +141,8 @@ impl Cli {
                     std::process::exit(1);
                 }
             }
-            Command::Status => {
-                let status = fetch_daemon_status(&state_dir).await?;
+            Command::Status { all } => {
+                let status = fetch_status(&state_dir, all).await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
             Command::Profiles {

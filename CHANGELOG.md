@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+### Keep coordinator status small on long runs
+
+`acpee status` and `GET /v1/status` now return active tasks and agents whose status is other than `terminated`. The new `totals` field counts retained history. Polls read committed rows independently of workspace creation, merges and teardown. Upgrading the CLI also gives an existing daemon's callers the compact output immediately. Use `status --all` to browse history or `inspect_agent` for one worker's full report.
+
+### Make tool choices discoverable in MCP clients
+
+`tools/list` now explains how to adopt or share a workspace, seed a builder cache with `copy_ignored`, and interpret each worker’s `seed` result. Coordinators can discover all four event modes, resume a rolling pool using its cursor, and see which workspace and branch a discard can remove. Workers can ask free-text questions or suggest choices.
+
 ## 0.4.0
 
 ### Recover unfinished builder work

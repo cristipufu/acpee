@@ -205,7 +205,11 @@ Use a returned choice value or its unique display name. Omit either field to kee
 
 Each record in `agents[]` includes the harness’s current model and effort values. Either field can be `null` when unknown. Model switches and harness configuration updates refresh the card, and the last known selection survives daemon restarts.
 
-With `since_seq`, newly settled tasks carry their full outcomes. Older settled tasks contain just `id`, `agent_id`, `status`, and `outcome_chars` (the character count of the serialized outcome, or zero when absent). Fetch the original outcome through `inspect_agent`. Omit `since_seq` for the full snapshot.
+In `await_events`, passing `since_seq` includes full outcomes for newly settled tasks. Older settled tasks contain just `id`, `agent_id`, `status`, and `outcome_chars` (the character count of the serialized outcome, or zero when absent). Fetch the original outcome through `inspect_agent`. Omit `since_seq` for the full snapshot.
+
+**Polling status.** `acpee status` and `GET /v1/status` return every agent whose status is other than `terminated` (including failed agents), active tasks and pending interrupts. Task outcomes are omitted. The `totals` object counts live and terminated agents and active and settled tasks. A new CLI also trims responses from older daemons, so upgrading the CLI takes effect for existing coordinators immediately.
+
+Use `inspect_agent` with an agent ID for a full task report. To browse the entire retained history, use `acpee status --all` or `GET /v1/status?all=true`.
 
 **Stable status interface.** In both `acpee --state-dir <dir> status` and `GET /v1/status`, each element of `agents` has these flat fields: `id`, `name`, `profile_id`, `status`, `current_tool_title`, `last_thought`, `last_assistant_line`, `pending_interrupt`, `model`, and `effort`. An unknown value is JSON `null`. Clients can depend on these field names and accept additional fields.
 

@@ -4,6 +4,15 @@ use crate::domain::interrupt::InterruptRecord;
 use crate::domain::task::{TaskRecord, TaskSummary};
 use crate::ports::error::AppError;
 
+/// Committed rows for a status poll, with counts across retained history.
+pub struct StatusRecords {
+    pub agents: Vec<AgentRecord>,
+    pub tasks: Vec<TaskSummary>,
+    pub pending_interrupts: Vec<InterruptRecord>,
+    pub agent_count: usize,
+    pub task_count: usize,
+}
+
 /// Durable persistence boundary backing stateless MCP requests.
 pub trait StateRepository: Send + Sync {
     fn forget_agent(&self, id: &AgentId) -> Result<(), AppError>;
@@ -13,6 +22,7 @@ pub trait StateRepository: Send + Sync {
 
     fn upsert_agent(&self, record: &AgentRecord) -> Result<(), AppError>;
     fn get_agent(&self, id: &AgentId) -> Result<Option<AgentRecord>, AppError>;
+    fn status_records(&self, all: bool) -> Result<StatusRecords, AppError>;
     fn list_agents(&self) -> Result<Vec<AgentRecord>, AppError>;
 
     /// Atomically publishes an agent and its active task with an optional interrupt change.

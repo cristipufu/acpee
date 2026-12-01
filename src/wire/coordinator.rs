@@ -16,22 +16,22 @@ pub(crate) struct SpawnAgentRequestDto {
     name: String,
     /// ACP harness profile ID from `list_profiles` (e.g. `"agy"`, `"claude"`, `"codex"`, `"grok"`, `"gemini"`, `"opencode"`, `"goose"`).
     profile: String,
-    /// Worker assignment and workspace default. All roles use the same harness permissions.
+    /// Use `builder` to implement changes, `reviewer` to inspect them, `advisor` for advice, or `custom` for another assignment. All roles use the same harness permissions.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "super::RolePresetDto")]
     role: RolePreset,
-    /// Absolute repository root for a new workspace. Omit when attaching to a builder.
+    /// Absolute repository root, required when creating a workspace. With workspace_path, supply the parent repository to recognize a linked worktree for merge (defaults to workspace_path itself). Omit with worktree_of.
     repo_root: Option<PathBuf>,
-    /// Existing builder agent ID whose working directory this new harness will share. Required for reviewers.
+    /// Pass the builder's agent_id to start a fresh harness in its working directory. Reviewers need either worktree_of or workspace_path. Omit repo_root, workspace_mode and workspace_path when using worktree_of.
     #[serde_as(as = "Option<JsonModel>")]
     #[schemars(with = "Option<String>")]
     worktree_of: Option<AgentId>,
-    /// Absolute existing directory prepared by the caller, outside the acpee state directory. Supply repo_root for repository membership. The caller retains ownership. Omit worktree_of and workspace_mode.
+    /// Run in this existing absolute directory outside the acpee state directory. Cleanup preserves the directory and its branch. Only one live builder can use a path. Omit worktree_of and workspace_mode.
     #[serde(default)]
     workspace_path: Option<PathBuf>,
-    /// Gitignore-style patterns for seeding ignored files into a newly created worktree. Overrides .worktreeinclude. An empty array disables seeding.
+    /// Seed a new acpee-created git_worktree with matching Git-ignored files from repo_root before the harness starts. Files use copy-on-write by default. Use gitignore-style patterns, e.g. `["target/", "!target/**/incremental/"]`. Omit to read `.worktreeinclude` from repo_root if present. Pass `[]` to disable seeding.
     copy_ignored: Option<Vec<String>>,
-    /// Optional workspace isolation override (`"git_worktree"`, `"shared"`, or `"temp_clone"`). When omitted, `"builder"` defaults to `"git_worktree"` and `"advisor"` defaults to `"shared"`. Omit when attaching to a builder.
+    /// git_worktree creates a separate branch (builder default). shared runs in repo_root (advisor and custom default). temp_clone creates a disposable clone that cannot be merged with merge_worktree. Omit with workspace_path or worktree_of.
     #[serde(default)]
     #[serde_as(as = "Option<JsonModel>")]
     #[schemars(with = "Option<super::WorkspaceModeDto>")]
@@ -98,7 +98,7 @@ pub(crate) enum WakeConditionDto {
     InterruptOrAllDone,
     /// Rolling pools: wake for a pending interrupt, any watched task settling, or a watched worker exiting.
     InterruptOrAnyDone,
-    /// Wakes on the very next state transition (any single worker finishing, failing, or requesting input). Useful when streaming incremental progress or dispatching paired reviewers as each builder finishes.
+    /// Default. Wait for the next watched worker state transition.
     AnyEvent,
     /// Also watch coalesced transcript and plan updates.
     AnyActivity,

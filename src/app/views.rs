@@ -11,6 +11,12 @@ pub struct AwaitEventsSnapshot {
     pub pending_interrupts: Vec<InterruptRecord>,
 }
 
+pub struct StatusSnapshot {
+    pub snapshot: AwaitEventsSnapshot,
+    pub agent_count: usize,
+    pub task_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentCard {
     pub agent: AgentRecord,

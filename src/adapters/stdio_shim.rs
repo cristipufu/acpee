@@ -115,6 +115,13 @@ async fn daemon_is_live(addr: SocketAddr, pid: u32) -> bool {
 }
 
 pub async fn fetch_daemon_status(state_dir: &Path) -> Result<serde_json::Value, AppError> {
+    fetch_status(state_dir, false).await
+}
+
+pub(super) async fn fetch_status(
+    state_dir: &Path,
+    all: bool,
+) -> Result<serde_json::Value, AppError> {
     let Some(info) = probe_existing_daemon(state_dir).await else {
         return Ok(serde_json::json!({
             "daemon": "stopped",
@@ -123,7 +130,11 @@ pub async fn fetch_daemon_status(state_dir: &Path) -> Result<serde_json::Value, 
     };
     let (status, body) = http_get(
         info.bind,
-        "/v1/status",
+        if all {
+            "/v1/status?all=true"
+        } else {
+            "/v1/status"
+        },
         Some(info.coordinator_token.expose_secret()),
     )
     .await?;
@@ -132,8 +143,10 @@ pub async fn fetch_daemon_status(state_dir: &Path) -> Result<serde_json::Value, 
             "status request returned HTTP {status}"
         )));
     }
-    serde_json::from_slice(&body)
-        .map_err(|e| AppError::Runtime(format!("invalid status JSON from daemon: {e}")))
+    let mut report = serde_json::from_slice(&body)
+        .map_err(|e| AppError::Runtime(format!("invalid status JSON from daemon: {e}")))?;
+    super::status::project(&mut report, all, None);
+    Ok(report)
 }
 
 /// Runs the Coordinator `stdio` shim, auto-spawning the background daemon and bridging

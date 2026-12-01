@@ -1,0 +1,82 @@
+{
+  "timed_out": false,
+  "seq": 1796153834249359,
+  "agents": [
+    {
+      "id": "agt_fixture_0",
+      "name": "builder-0",
+      "profile_id": "codex",
+      "role": "builder",
+      "group_id": "pool",
+      "worktree_of": null,
+      "workspace_mode": "shared",
+      "workspace_owned": false,
+      "workspace_base": null,
+      "repo_root": "/example/project",
+      "cwd": "/example/project",
+      "worktree_branch": null,
+      "acp_session_id": "session-0",
+      "model": "fixture-model",
+      "effort": "high",
+      "created_at_epoch_ms": 1800000000000,
+      "status": "running_turn",
+      "last_thought": null,
+      "last_assistant_line": null,
+      "current_tool_title": null,
+      "plan_summary": null,
+      "pending_interrupt": null
+    },
+    {
+      "id": "agt_fixture_1",
+      "name": "builder-1",
+      "profile_id": "codex",
+      "role": "builder",
+      "group_id": "pool",
+      "worktree_of": null,
+      "workspace_mode": "shared",
+      "workspace_owned": false,
+      "workspace_base": null,
+      "repo_root": "/example/project",
+      "cwd": "/example/project",
+      "worktree_branch": null,
+      "acp_session_id": "session-1",
+      "model": "fixture-model",
+      "effort": "high",
+      "created_at_epoch_ms": 1800000000001,
+      "status": "terminated",
+      "last_thought": null,
+      "last_assistant_line": null,
+      "current_tool_title": null,
+      "plan_summary": null,
+      "pending_interrupt": null
+    }
+  ],
+  "tasks": [
+    {
+      "id": "tsk_fixture_1",
+      "agent_id": "agt_fixture_1",
+      "status": "completed",
+      "prompt_preview": "Run the unit tests.",
+      "outcome": {
+        "stop_reason": "end_turn",
+        "assistant_text": "All tests passed.",
+        "structured_report": null
+      },
+      "error_message": null,
+      "created_at_epoch_ms": 1800000000001,
+      "updated_at_epoch_ms": 1800000001001
+    },
+    {
+      "id": "tsk_fixture_0",
+      "agent_id": "agt_fixture_0",
+      "status": "working",
+      "prompt_preview": "Run the unit tests.",
+      "outcome": null,
+      "error_message": null,
+      "created_at_epoch_ms": 1800000000000,
+      "updated_at_epoch_ms": 1800000001000
+    }
+  ],
+  "pending_interrupts": [],
+  "orphans": []
+}
