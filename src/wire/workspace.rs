@@ -56,5 +56,37 @@ pub(crate) struct ProfileHealthDto {
     profile: HarnessProfile,
     available: bool,
     resolved_binary: Option<PathBuf>,
+    #[serde_as(as = "Option<JsonModel>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<ProfileOptions>,
 }
 json_model!(ProfileHealth, ProfileHealthDto, serialize);
+
+#[derive(Serialize)]
+#[serde(remote = "ProfileChoice")]
+struct ProfileChoiceDto {
+    value: String,
+    name: String,
+}
+json_model!(ProfileChoice, ProfileChoiceDto, serialize);
+
+#[serde_as]
+#[derive(Serialize)]
+#[serde(remote = "ProfileSelector")]
+struct ProfileSelectorDto {
+    current: String,
+    #[serde_as(as = "Vec<JsonModel>")]
+    choices: Vec<ProfileChoice>,
+}
+json_model!(ProfileSelector, ProfileSelectorDto, serialize);
+
+#[serde_as]
+#[derive(Serialize)]
+#[serde(remote = "ProfileOptions")]
+struct ProfileOptionsDto {
+    #[serde_as(as = "Option<JsonModel>")]
+    model: Option<ProfileSelector>,
+    #[serde_as(as = "Option<JsonModel>")]
+    effort: Option<ProfileSelector>,
+}
+json_model!(ProfileOptions, ProfileOptionsDto, serialize);

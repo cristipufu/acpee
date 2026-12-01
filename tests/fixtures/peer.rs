@@ -13,9 +13,41 @@ struct Peer {
     turns: usize,
     claude: bool,
     auto_selected: bool,
+    model: String,
+    effort: String,
 }
 
 impl Peer {
+    fn config_options(&self) -> Value {
+        let mut efforts = vec![json!({"value":"high","name":"High"})];
+        if self.model == "opus-test" {
+            efforts.push(json!({"value":"xhigh","name":"Extra High"}));
+            efforts.push(json!({"value":"max","name":"Maximum"}));
+        }
+        json!([
+            {"type":"select","id":"engine","name":"Model","category":"model","currentValue":self.model,
+             "options":[{"group":"claude","name":"Claude","options":[{"value":"default","name":"Default"},
+                       {"value":"opus-test","name":"Opus 5.5"}]}]},
+            {"type":"select","id":"budget","name":"Reasoning","category":"thought_level","currentValue":self.effort,"options":efforts},
+            {"type":"select","id":"mode","name":"Permissions","currentValue":if self.auto_selected {"auto"} else {"default"},
+             "options":[{"value":"default","name":"Manual"},{"value":"bypassPermissions","name":"Bypass"},{"value":"auto","name":"Auto"}]}
+        ])
+    }
+
+    fn set_config(&mut self, params: &Value) -> Result<Value> {
+        match (params["configId"].as_str(), params["value"].as_str()) {
+            (Some("engine"), Some("opus-test")) => self.model = "opus-test".into(),
+            (Some("budget"), Some("xhigh")) if self.model == "opus-test" => {
+                self.effort = "xhigh".into()
+            }
+            // Simulate a harness that silently substitutes its default.
+            (Some("budget"), Some("max")) => self.effort = "high".into(),
+            (Some("mode"), Some("auto")) => self.auto_selected = true,
+            _ => anyhow::bail!("unexpected selection {params}"),
+        }
+        Ok(json!({"configOptions":self.config_options()}))
+    }
+
     async fn emit(&mut self, frame: Value) -> Result<()> {
         self.output
             .write_all(format!("{frame}\n").as_bytes())
@@ -143,7 +175,13 @@ impl Peer {
                 self.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"build","status":"completed"})).await?;
                 self.question().await?;
             }
-            "check mode" => ensure!(self.auto_selected, "expected Auto before first turn"),
+            "check selection" => {
+                ensure!(self.auto_selected, "expected Auto before first turn");
+                ensure!(
+                    self.model == "opus-test" && self.effort == "xhigh",
+                    "incorrect selection"
+                );
+            }
             "cancel" => return self.await_cancellation().await,
             "progress" => {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -183,24 +221,29 @@ impl Peer {
                     ensure!(std::env::var_os("ACPEE_FIXTURE_SECRET").is_none());
                     ensure!(frame["params"]["clientCapabilities"]["terminal"] == false);
                     eprintln!("fixture initialized");
-                    json!({"protocolVersion":1,"agentCapabilities":{}})
+                    json!({"protocolVersion":1,"agentCapabilities":if self.claude {
+                        json!({"sessionCapabilities":{"options":{}}})
+                    } else { json!({}) }})
                 }
                 Some("session/new") => {
                     self.worker_server = frame["params"]["mcpServers"][0].clone();
                     if self.claude {
-                        json!({"sessionId":SESSION, "configOptions":[{"type":"select","id":"mode","name":"Permissions",
-                            "currentValue":"default", "options":[{"value":"default","name":"Manual"},
-                            {"value":"bypassPermissions", "name":"Bypass"}, {"value":"auto","name":"Auto"}]}]})
+                        json!({"sessionId":SESSION, "configOptions":self.config_options()})
                     } else {
                         json!({"sessionId":SESSION})
                     }
                 }
-                Some("session/set_config_option") if self.claude => {
+                Some("session/options") if self.claude => {
                     ensure!(
-                        frame["params"]["configId"] == "mode" && frame["params"]["value"] == "auto"
+                        std::path::Path::new(
+                            frame["params"]["cwd"].as_str().context("missing cwd")?
+                        )
+                        .is_absolute()
                     );
-                    self.auto_selected = true;
-                    json!({"configOptions":[]})
+                    json!({"configOptions":self.config_options()})
+                }
+                Some("session/set_config_option") if self.claude => {
+                    self.set_config(&frame["params"])?
                 }
                 Some("session/set_config_option") => {
                     self.emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported fixture model"}})).await?;
@@ -251,6 +294,8 @@ pub async fn run(claude: bool) -> Result<()> {
         turns: 0,
         claude,
         auto_selected: false,
+        model: "default".into(),
+        effort: "high".into(),
     }
     .run()
     .await

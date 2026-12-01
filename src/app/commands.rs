@@ -21,6 +21,7 @@ pub struct SpawnAgentRequest {
     pub workspace_mode: Option<WorkspaceMode>,
     pub group_id: Option<GroupId>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub system_prompt: Option<String>,
 }
 

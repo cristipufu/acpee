@@ -1,4 +1,6 @@
-use crate::ports::profiles::{HarnessProfile, ProfileCatalog, ProfileHealth};
+use crate::ports::error::AppError;
+use crate::ports::profiles::{HarnessProfile, ProfileCatalog, ProfileHealth, ProfileOptions};
+use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -23,9 +25,27 @@ impl StaticProfileCatalog {
     }
 }
 
+#[async_trait]
 impl ProfileCatalog for StaticProfileCatalog {
     fn resolve(&self, profile_id: &str) -> Option<HarnessProfile> {
         self.profiles.get(profile_id).cloned()
+    }
+
+    async fn discover_options(
+        &self,
+        profile: &HarnessProfile,
+        model: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Result<ProfileOptions, AppError> {
+        let temp;
+        let cwd = match cwd {
+            Some(path) => path,
+            None => {
+                temp = tempfile::tempdir()?;
+                temp.path()
+            }
+        };
+        super::acp_runtime::discover_profile_options(profile, model, cwd).await
     }
 
     fn list_with_health(&self) -> Vec<ProfileHealth> {
@@ -37,6 +57,7 @@ impl ProfileCatalog for StaticProfileCatalog {
                     profile: profile.clone(),
                     available: resolved_binary.is_some(),
                     resolved_binary,
+                    options: None,
                 }
             })
             .collect()

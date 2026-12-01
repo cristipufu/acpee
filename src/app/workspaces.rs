@@ -11,7 +11,6 @@ use crate::ports::runtime::{
 use crate::ports::workspace::{
     MergeStrategy, ProvisionedWorkspace, WorkspaceManager, WorkspaceMergeOutcome,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub struct WorkspaceService {
@@ -126,17 +125,13 @@ impl WorkspaceService {
         let (provisioned, attachment) = self.prepare_workspace(&agent_id, &req).await?;
 
         let worker_token = WorkerToken::generate();
-        let mut config_overrides = BTreeMap::new();
-        if let Some(model) = req.model {
-            config_overrides.insert("model".into(), model);
-        }
-
         let spec = SpawnSessionSpec {
             agent_id: agent_id.clone(),
             profile: profile.clone(),
             cwd: provisioned.cwd.clone(),
             system_prompt: req.system_prompt,
-            config_overrides,
+            model: req.model,
+            effort: req.effort,
             loopback_mcp: LoopbackMcpEndpoint {
                 http_url: format!("{}/mcp/worker", self.config.daemon_base_url),
                 acpee_executable: self.config.acpee_executable.clone(),
@@ -247,7 +242,12 @@ impl WorkspaceService {
             .await
     }
 
-    pub fn list_profiles(&self) -> Vec<ProfileHealth> {
-        self.profiles.list_with_health()
+    pub async fn list_profiles(
+        &self,
+        profile: Option<&str>,
+        model: Option<&str>,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<Vec<ProfileHealth>, AppError> {
+        super::profiles::list_profiles(self.profiles.as_ref(), profile, model, repo_root).await
     }
 }

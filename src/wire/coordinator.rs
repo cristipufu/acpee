@@ -35,9 +35,12 @@ pub(crate) struct SpawnAgentRequestDto {
     #[serde_as(as = "Option<JsonModel>")]
     #[schemars(with = "Option<String>")]
     group_id: Option<GroupId>,
-    /// Optional model identifier override forwarded via ACP `session/set_config_option(configId="model")` (e.g. `"claude-sonnet-4-5"`, `"gpt-5.4"`).
+    /// Optional model value from `list_profiles(profile)`. Omit to use the harness default.
     #[serde(default)]
     model: Option<String>,
+    /// Optional reasoning-effort value such as `"xhigh"`. Use `list_profiles(profile, model)` to see which values that model supports. Unsupported selections fail this worker's spawn.
+    #[serde(default, alias = "reasoning_effort")]
+    effort: Option<String>,
     /// Optional role/persona instructions injected into `session/new` when supported by the target ACP harness.
     #[serde(default)]
     system_prompt: Option<String>,

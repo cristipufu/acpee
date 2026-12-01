@@ -4,7 +4,6 @@ use crate::domain::interrupt::PermissionChoice;
 use crate::ports::error::AppError;
 use crate::ports::profiles::HarnessProfile;
 use async_trait::async_trait;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +21,8 @@ pub struct SpawnSessionSpec {
     pub profile: HarnessProfile,
     pub cwd: PathBuf,
     pub system_prompt: Option<String>,
-    pub config_overrides: BTreeMap<String, String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub loopback_mcp: LoopbackMcpEndpoint,
 }
 

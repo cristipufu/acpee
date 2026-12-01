@@ -68,8 +68,8 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 ### Coordinator Tools (`/mcp/coordinator`)
 | Tool | Purpose |
 | :--- | :--- |
-| `list_profiles` | List configured ACP commands, default options, and executable availability |
-| `spawn_agents` | Start workers in `shared`, `git_worktree`, or `temp_clone` workspaces, or attach a fresh harness to a builder with `worktree_of` |
+| `list_profiles` | List available harnesses, or query one profile for model and reasoning-effort choices |
+| `spawn_agents` | Choose each worker’s model and effort. Start workers in `shared`, `git_worktree`, or `temp_clone` workspaces, or attach a fresh harness to a builder with `worktree_of` |
 | `dispatch_prompts` | Send task instructions to existing worker sessions (`async` or `until_interrupt_or_done`) |
 | `await_events` | Multiplexed barrier waiting for completions, `ask_coordinator` questions, or permission interrupts |
 | `resolve_interrupt` | Choose a harness permission option or answer a worker question |
@@ -104,6 +104,7 @@ acpee stdio
 acpee daemon run
 acpee status
 acpee profiles
+acpee profiles claude
 ```
 
 ---
@@ -118,6 +119,27 @@ acpee profiles
 4. **Merge.** Call `merge_worktree` on the builder. Merge and cherry-pick require a `git_worktree`. Cleanup closes idle attached sessions.
 
 Batch results follow input order. Each entry contains an `agent_id` or its name, profile, and error. Failed launches roll back newly provisioned workspaces. A failed reviewer launch preserves the builder’s worktree.
+
+### Choose a model and reasoning effort
+
+Call `list_profiles` with `{"profile":"claude"}` to see the model names and values offered by your installed adapter. Add the chosen `model` to that call to see its effort levels. Pass `repo_root` too when the project has its own harness settings.
+
+For example, if the adapter lists Opus 5.5 and offers `xhigh`, send this to `spawn_agents`:
+
+```json
+{
+  "agents": [{
+    "name": "builder",
+    "profile": "claude",
+    "role": "builder",
+    "repo_root": "/absolute/path/to/repo",
+    "model": "Opus 5.5",
+    "effort": "xhigh"
+  }]
+}
+```
+
+Use a returned choice value or its unique display name. Omit either field to keep the harness default. An unsupported combination returns an error for that worker before its first turn.
 
 ### Watch workers
 

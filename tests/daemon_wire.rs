@@ -308,6 +308,46 @@ async fn verify_auth(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn verify_profile_options(
+    fixture: &Fixture,
+    client: &mut McpClient,
+    repo: &Path,
+) -> Result<()> {
+    let inventory = client.call("list_profiles", json!({})).await?;
+    ensure!(
+        inventory.as_array().is_some_and(
+            |rows| rows.len() == 7 && rows.iter().all(|row| row.get("options").is_none())
+        )
+    );
+    let defaults = client
+        .call(
+            "list_profiles",
+            json!({"profile":"claude","repo_root":repo}),
+        )
+        .await?;
+    let options = &defaults[0]["options"];
+    ensure!(options["model"]["choices"][1] == json!({"value":"opus-test","name":"Opus 5.5"}));
+    ensure!(options["effort"]["choices"] == json!([{"value":"high","name":"High"}]));
+    let selected = client
+        .call(
+            "list_profiles",
+            json!({"profile":"claude","model":"Opus 5.5","repo_root":repo}),
+        )
+        .await?;
+    ensure!(selected[0]["options"]["model"]["current"] == "opus-test");
+    ensure!(selected[0]["options"]["effort"]["choices"][1]["value"] == "xhigh");
+    let fallback = client
+        .call("list_profiles", json!({"profile":"grok"}))
+        .await?;
+    ensure!(fallback[0]["options"] == json!({"model":null,"effort":null}));
+    let status = fetch_daemon_status(&fixture.state()).await?;
+    ensure!(
+        status["agents"] == json!([]) && status["tasks"] == json!([]),
+        "discovery registered a worker: {status}"
+    );
+    Ok(())
+}
+
 async fn verify_detached_startup_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir(dir.path().join("acpee.db"))?;
@@ -357,6 +397,7 @@ async fn daemon_wire() -> Result<()> {
     );
     verify_auth(&fixture).await?;
     let mut client = fixture.coordinator()?;
+    verify_profile_options(&fixture, &mut client, &repo).await?;
     let id = exercise_session(&fixture, &mut client, &repo).await?;
     client.call("dispatch_prompts", json!({"items":[{"agent_id":id,"prompt":"descendant"}],"wait_mode":"until_interrupt_or_done"})).await?;
     let failing = client.call("spawn_agents", json!({"agents":[{"name":"failing worker","profile":"grok","role":"custom","repo_root":repo}]})).await?;
@@ -403,21 +444,49 @@ async fn daemon_wire() -> Result<()> {
         "{snapshot}"
     );
     let mut coordinator = fixture.coordinator()?;
+    let builder = json!({"name":"Opus builder","profile":"claude","role":"builder",
+        "workspace_mode":"shared","repo_root":repo,"model":"opus-test","effort":"xhigh"});
+    let mut unsupported = builder.clone();
+    unsupported["model"] = json!("default");
+    let mut ignored = builder.clone();
+    ignored["effort"] = json!("max");
+    let mut unadvertised = builder.clone();
+    unadvertised["profile"] = json!("grok");
+    unadvertised
+        .as_object_mut()
+        .context("expected builder object")?
+        .remove("model");
     let result = coordinator
         .call(
             "spawn_agents",
-            json!({"agents":[{
-                "name":"advisor","profile":"claude","role":"advisor","repo_root":repo
-            }]}),
+            json!({"agents":[builder,unsupported,ignored,unadvertised]}),
         )
         .await?;
-    let advisor = result[0]["agent_id"]
+    let agent = result[0]["agent_id"]
         .as_str()
-        .context("Claude fixture handshake")?;
+        .with_context(|| format!("Claude fixture handshake: {result}"))?;
+    ensure!(
+        result[1]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("xhigh") && e.contains("high")),
+        "{result}"
+    );
+    ensure!(
+        result[2]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("max") && e.contains("high")),
+        "{result}"
+    );
+    ensure!(
+        result[3]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not advertise an effort selector")),
+        "{result}"
+    );
     let turns = coordinator
         .call(
             "dispatch_prompts",
-            json!({"items":[{"agent_id":advisor, "prompt":"check mode"}],
+            json!({"items":[{"agent_id":agent, "prompt":"check selection"}],
         "wait_mode":"until_interrupt_or_done"}),
         )
         .await?;

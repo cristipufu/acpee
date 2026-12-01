@@ -29,7 +29,7 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
 ## Standard Orchestration Playbooks
 
 1. **Builder => Reviewer Pipeline (1-on-1)**
-   - Call `list_profiles` if unsure which harnesses are installed (`available: true`).
+   - Call `list_profiles` for harness availability or pass profile and optional model to discover supported effort values.
    - Spawn a builder with an absolute repo_root. Use its returned agent_id as worktree_of when spawning a fresh reviewer harness.
    - Call `dispatch_prompts` targeting the builder with `wait_mode: \"until_interrupt_or_done\"`.
    - If the builder pauses (`status: \"input_required\"` / `pending_interrupt`), call `resolve_interrupt` and then `await_events` until the builder reaches `status: \"completed\"`.
@@ -50,6 +50,16 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
 - `kind == \"worker_question\"`: The worker called `ask_coordinator` mid-turn. Reply via `resolve_interrupt(action: \"answer\", answer: \"...\")`.
 - `kind == \"permission_request\"`: The worker paused on `session/request_permission`.
   - Inspect the harness options. Use `select_option` with its exact `option_id`, or use `allow_once` or `reject`.";
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListProfilesParams {
+    /// Installed profile ID to query for live model and reasoning-effort choices. Omit for a quick inventory.
+    pub profile: Option<String>,
+    /// Optional model value for the selected profile. Returns the effort choices available for that model.
+    pub model: Option<String>,
+    /// Optional absolute project root to include project-specific harness configuration. Defaults to a temporary directory.
+    pub repo_root: Option<std::path::PathBuf>,
+}
 
 /// Parameters for `spawn_agents`.
 #[serde_as]
@@ -245,7 +255,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "list_profiles",
         title = "List ACP Agent Profiles",
-        description = "Discover all configured coding agent harness profiles (`agy`, `claude`, `codex`, `grok`, `gemini`, `opencode`, `goose`), their default config options, and whether each ACP binary is installed (`available: true`) on PATH. Call this before `spawn_agents` when choosing harnesses.",
+        description = "List installed ACP harnesses and availability. Pass profile to query its model and reasoning-effort choices, and optionally model to see that model’s effort choices. Use the returned choice values in spawn_agents.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -253,15 +263,31 @@ impl CoordinatorMcpServer {
             open_world_hint = false
         )
     )]
-    async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
-        let profiles = self.orchestrator.workspaces.list_profiles();
-        json_result(&profiles)
+    async fn list_profiles(
+        &self,
+        Parameters(params): Parameters<ListProfilesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .orchestrator
+            .workspaces
+            .list_profiles(
+                params.profile.as_deref(),
+                params.model.as_deref(),
+                params.repo_root.as_deref(),
+            )
+            .await
+        {
+            Ok(profiles) => json_result(&profiles),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                error.to_string(),
+            )])),
+        }
     }
 
     #[tool(
         name = "spawn_agents",
         title = "Spawn ACP Sub-Agents",
-        description = "Launch one or more stateful ACP coding agent sessions (`builder`, `reviewer`, `advisor`, or `custom`). Builders automatically get isolated `git_worktree` branches so parallel workers never overwrite each other. Set worktree_of to the builder ID to launch a reviewer in that directory. All roles use the same harness permissions. Returns one result per input, containing an agent_id or error. Automatically injects loopback MCP tools (`ask_coordinator`, `submit_structured_output`) into every spawned session.",
+        description = "Launch one or more stateful ACP coding agent sessions (`builder`, `reviewer`, `advisor`, or `custom`). Builders automatically get isolated `git_worktree` branches so parallel workers never overwrite each other. Set model and effort independently per worker using values from list_profiles. Set worktree_of to the builder ID to launch a reviewer in that directory. All roles use the same harness permissions. Returns one result per input, containing an agent_id or error. Automatically injects loopback MCP tools (`ask_coordinator`, `submit_structured_output`) into every spawned session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

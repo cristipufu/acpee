@@ -1,14 +1,18 @@
+mod configuration;
+mod settings;
 use crate::domain::agent::{TranscriptEntry, TranscriptKind};
 use crate::domain::ids::AgentId;
 use crate::domain::interrupt::{PermissionChoice, PermissionChoiceKind};
 use crate::infra::process_group::{SupervisedProcess, read_bounded_line};
 use crate::infra::profile_catalog::resolve_executable;
 use crate::ports::error::AppError;
+use crate::ports::profiles::HarnessProfile;
 use crate::ports::runtime::{
     AgentRuntime, IncomingPermissionRequest, PermissionOutcomeDecision, PromptTurnResult,
     RuntimeEventSink, SpawnSessionSpec, WorkerSession,
 };
 use agent_client_protocol_schema::ProtocolVersion;
+use agent_client_protocol_schema::v1::ToolCallStatus;
 use agent_client_protocol_schema::v1::{
     ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities, HttpHeader,
     Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
@@ -17,14 +21,12 @@ use agent_client_protocol_schema::v1::{
     SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SessionModeId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
 };
-use agent_client_protocol_schema::v1::{
-    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionModeState,
-    SetSessionConfigOptionResponse, ToolCallStatus,
-};
 use async_trait::async_trait;
+pub(super) use configuration::discover_profile_options;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -183,7 +185,7 @@ struct RawJsonRpcError {
 
 pub struct StdioAcpSession {
     agent_id: AgentId,
-    owner: std::sync::Weak<dyn RuntimeEventSink>,
+    owner: Option<std::sync::Weak<dyn RuntimeEventSink>>,
     acp_session_id: SessionId,
     stdin: Arc<AsyncMutex<ChildStdin>>,
     next_id: AtomicI64,
@@ -201,11 +203,40 @@ impl StdioAcpSession {
         spec: SpawnSessionSpec,
         sink: Arc<dyn RuntimeEventSink>,
     ) -> Result<Arc<Self>, AppError> {
-        let program = resolve_executable(&spec.profile.command)
-            .unwrap_or_else(|| std::path::PathBuf::from(&spec.profile.command));
+        let mut session = Self::launch(
+            &spec.profile,
+            &spec.cwd,
+            spec.agent_id.clone(),
+            Some(sink.clone()),
+        )
+        .await?;
+        let handshake = async {
+            let process = super::process_identity::identify(session.process.group_id())?
+                .ok_or_else(|| AppError::Runtime("worker exited before initialize".into()))?;
+            sink.on_process_started(&spec.agent_id, &process)?;
+            session.perform_handshake(&spec).await
+        }
+        .await;
+        match handshake {
+            Ok(id) => {
+                session.acp_session_id = id;
+                Ok(Arc::new(session))
+            }
+            Err(error) => session.finish(Err(error)).await,
+        }
+    }
+
+    async fn launch(
+        profile: &HarnessProfile,
+        cwd: &Path,
+        agent_id: AgentId,
+        sink: Option<Arc<dyn RuntimeEventSink>>,
+    ) -> Result<Self, AppError> {
+        let program = resolve_executable(&profile.command)
+            .unwrap_or_else(|| std::path::PathBuf::from(&profile.command));
         let mut cmd = Command::new(program);
-        configure_worker_environment(&mut cmd, &spec.profile.id);
-        cmd.args(&spec.profile.args).current_dir(&spec.cwd);
+        configure_worker_environment(&mut cmd, &profile.id);
+        cmd.args(&profile.args).current_dir(cwd);
 
         let spawned = SupervisedProcess::spawn(cmd).await?;
         let stderr = super::stderr_tail::StderrTail::capture(spawned.stderr);
@@ -218,8 +249,8 @@ impl StdioAcpSession {
         let reader_stdin = Arc::clone(&stdin);
         let reader_pending = Arc::clone(&pending_rpcs);
         let reader_accum = Arc::clone(&turn_text_accumulator);
-        let reader_sink = Arc::clone(&sink);
-        let agent_id_for_reader = spec.agent_id.clone();
+        let owner = sink.as_ref().map(Arc::downgrade);
+        let agent_id_for_reader = agent_id.clone();
 
         let mut stdout = spawned.stdout;
         let reader_handle = tokio::spawn(async move {
@@ -236,7 +267,7 @@ impl StdioAcpSession {
                             &reader_stdin,
                             &reader_pending,
                             &reader_accum,
-                            &reader_sink,
+                            sink.as_ref(),
                             turn_cancel_rx.clone(),
                         );
                     }
@@ -257,12 +288,14 @@ impl StdioAcpSession {
             for tx in drained {
                 let _ = tx.send(Err("ACP worker process closed stdout".into()));
             }
-            reader_sink.on_worker_exited(&agent_id_for_reader, exit_reason);
+            if let Some(sink) = sink {
+                sink.on_worker_exited(&agent_id_for_reader, exit_reason);
+            }
         });
 
-        let provisional = Arc::new(Self {
-            agent_id: spec.agent_id.clone(),
-            owner: Arc::downgrade(&sink),
+        Ok(Self {
+            agent_id,
+            owner,
             acp_session_id: SessionId::new("initializing"),
             stdin,
             next_id: AtomicI64::new(1),
@@ -273,20 +306,15 @@ impl StdioAcpSession {
             stderr,
             closed,
             reader_task: Mutex::new(Some(reader_handle)),
-        });
+        })
+    }
 
-        // Perform ACP `initialize` + `session/new` handshake; if anything fails, shut down cleanly!
-        let initialize = async {
-            let process = super::process_identity::identify(provisional.process.group_id())?
-                .ok_or_else(|| AppError::Runtime("worker exited before initialize".into()))?;
-            sink.on_process_started(&spec.agent_id, &process)?;
-            provisional.perform_handshake(&spec).await
-        };
-        match initialize.await {
-            Ok(real_session_id) => provisional.with_session_id(real_session_id),
-            Err(err) => {
-                let cleanup = provisional.shutdown().await;
-                let failure = provisional.stderr.attach(err);
+    async fn finish<T>(&self, result: Result<T, AppError>) -> Result<T, AppError> {
+        let cleanup = self.shutdown().await;
+        match result {
+            Ok(value) => cleanup.map(|()| value),
+            Err(error) => {
+                let failure = self.stderr.attach(error);
                 cleanup.map_err(|e| {
                     AppError::Runtime(format!("{failure}; worker cleanup failed: {e}"))
                 })?;
@@ -295,38 +323,25 @@ impl StdioAcpSession {
         }
     }
 
-    fn with_session_id(self: Arc<Self>, session_id: SessionId) -> Result<Arc<Self>, AppError> {
-        let inner = Arc::try_unwrap(self).map_err(|_| {
-            AppError::Runtime("unexpected concurrent reference during handshake".into())
-        })?;
-        Ok(Arc::new(Self {
-            acp_session_id: session_id,
-            ..inner
-        }))
-    }
-
-    async fn perform_handshake(&self, spec: &SpawnSessionSpec) -> Result<SessionId, AppError> {
+    async fn initialize(&self, profile: &HarnessProfile) -> Result<InitializeResponse, AppError> {
         let fs_caps = FileSystemCapabilities::new()
-            .read_text_file(spec.profile.client_fs_enabled)
-            .write_text_file(spec.profile.client_fs_enabled);
+            .read_text_file(profile.client_fs_enabled)
+            .write_text_file(profile.client_fs_enabled);
         let client_caps = ClientCapabilities::new()
             .fs(fs_caps)
-            .terminal(spec.profile.client_terminal_enabled);
+            .terminal(profile.client_terminal_enabled);
 
         let init_req = InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(client_caps)
             .client_info(Implementation::new("acpee", env!("CARGO_PKG_VERSION")));
 
-        let init_val = tokio::time::timeout(
-            ACP_HANDSHAKE_TIMEOUT,
-            self.send_request("initialize", &init_req),
-        )
-        .await
-        .map_err(|_| AppError::Runtime("ACP `initialize` handshake timed out".into()))??;
+        let init_val = self.handshake_request("initialize", &init_req).await?;
+        serde_json::from_value(init_val)
+            .map_err(|e| AppError::Runtime(format!("invalid `initialize` response: {e}")))
+    }
 
-        let init_resp: InitializeResponse = serde_json::from_value(init_val)
-            .map_err(|e| AppError::Runtime(format!("invalid `initialize` response: {e}")))?;
-
+    async fn perform_handshake(&self, spec: &SpawnSessionSpec) -> Result<SessionId, AppError> {
+        let init_resp = self.initialize(&spec.profile).await?;
         // Choose HTTP loopback MCP if agent advertises `mcpCapabilities.http`, else mandatory Stdio MCP!
         let loopback_server = if init_resp.agent_capabilities.mcp_capabilities.http {
             McpServer::Http(
@@ -366,105 +381,37 @@ impl StdioAcpSession {
                 .system_prompt(SystemPrompt::new(vec![ContentBlock::from(sys.clone())]));
         }
 
-        let sess_val = tokio::time::timeout(
-            ACP_HANDSHAKE_TIMEOUT,
-            self.send_request("session/new", &new_sess_req),
+        let response = self.new_session(&new_sess_req).await?;
+        let id = response.session_id;
+        self.configure_worker(
+            &spec.profile,
+            &id,
+            response.config_options.unwrap_or_default(),
+            response.modes.as_ref(),
+            spec.model.as_deref(),
+            spec.effort.as_deref(),
         )
-        .await
-        .map_err(|_| AppError::Runtime("ACP `session/new` timed out".into()))??;
-
-        let sess_resp: NewSessionResponse = serde_json::from_value(sess_val)
-            .map_err(|e| AppError::Runtime(format!("invalid `session/new` response: {e}")))?;
-
-        let mut settings = sess_resp.config_options.unwrap_or_default();
-        let mut overrides = spec.profile.default_config_options.clone();
-        overrides.extend(spec.config_overrides.clone());
-        for (id, value) in overrides {
-            let response = self
-                .configure_session(&sess_resp.session_id, &id, &value)
-                .await?;
-            // Model changes can change which permission modes the harness offers.
-            if spec.profile.id == "claude" && response.get("configOptions").is_some() {
-                settings = serde_json::from_value::<SetSessionConfigOptionResponse>(response)
-                    .map_err(|e| {
-                        AppError::Runtime(format!(
-                            "invalid session/set_config_option response: {e}"
-                        ))
-                    })?
-                    .config_options;
-            }
-        }
-        if spec.profile.id == "claude" {
-            self.select_claude_mode(&sess_resp.session_id, &settings, sess_resp.modes.as_ref())
-                .await?;
-        }
-        Ok(sess_resp.session_id)
+        .await?;
+        Ok(id)
     }
 
-    async fn configure_session(
+    async fn new_session(
         &self,
-        session: &SessionId,
-        id: &str,
-        value: &str,
+        request: &NewSessionRequest,
+    ) -> Result<NewSessionResponse, AppError> {
+        let value = self.handshake_request("session/new", request).await?;
+        serde_json::from_value(value)
+            .map_err(|e| AppError::Runtime(format!("invalid `session/new` response: {e}")))
+    }
+
+    async fn handshake_request<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
     ) -> Result<Value, AppError> {
-        let request = SetSessionConfigOptionRequest::new(
-            session.clone(),
-            id.to_owned(),
-            SessionConfigOptionValue::from(value),
-        );
-        tokio::time::timeout(
-            ACP_HANDSHAKE_TIMEOUT,
-            self.send_request("session/set_config_option", &request),
-        )
-        .await
-        .map_err(|_| AppError::Runtime("session/set_config_option timed out".into()))?
-    }
-
-    async fn select_claude_mode(
-        &self,
-        session: &SessionId,
-        settings: &[SessionConfigOption],
-        legacy: Option<&SessionModeState>,
-    ) -> Result<(), AppError> {
-        // Auto runs Claude's classifier. Accounts and models offer different fallback modes.
-        const MODES: [&str; 3] = ["auto", "bypassPermissions", "acceptEdits"];
-        if let Some(setting) = settings
-            .iter()
-            .find(|setting| setting.id.0.as_ref() == "mode")
-            && let SessionConfigKind::Select(select) = &setting.kind
-        {
-            let preferred = MODES.into_iter().find(|id| match &select.options {
-                SessionConfigSelectOptions::Ungrouped(options) => {
-                    options.iter().any(|o| o.value.0.as_ref() == *id)
-                }
-                SessionConfigSelectOptions::Grouped(groups) => groups
-                    .iter()
-                    .flat_map(|group| &group.options)
-                    .any(|o| o.value.0.as_ref() == *id),
-                _ => false,
-            });
-            if let Some(id) = preferred
-                && select.current_value.0.as_ref() != id
-            {
-                self.configure_session(session, "mode", id).await?;
-            }
-        } else if let Some(modes) = legacy
-            && let Some(id) = MODES
-                .into_iter()
-                .find(|id| modes.available_modes.iter().any(|m| m.id.0.as_ref() == *id))
-            && modes.current_mode_id.0.as_ref() != id
-        {
-            tokio::time::timeout(
-                ACP_HANDSHAKE_TIMEOUT,
-                self.send_request(
-                    "session/set_mode",
-                    &json!({"sessionId":session, "modeId":id}),
-                ),
-            )
+        tokio::time::timeout(ACP_HANDSHAKE_TIMEOUT, self.send_request(method, params))
             .await
-            .map_err(|_| AppError::Runtime("session/set_mode timed out".into()))??;
-        }
-        Ok(())
+            .map_err(|_| AppError::Runtime(format!("ACP `{method}` timed out")))?
     }
 
     async fn send_request<P: Serialize>(
@@ -534,7 +481,7 @@ fn handle_inbound_line(
     stdin: &Arc<AsyncMutex<ChildStdin>>,
     pending_rpcs: &PendingRpcMap,
     turn_text_accumulator: &Arc<Mutex<String>>,
-    sink: &Arc<dyn RuntimeEventSink>,
+    sink: Option<&Arc<dyn RuntimeEventSink>>,
     mut cancel_rx: watch::Receiver<u64>,
 ) {
     let Ok(frame) = serde_json::from_str::<RawInboundFrame>(line) else {
@@ -557,7 +504,8 @@ fn handle_inbound_line(
         }
         // Notification from ACP worker (e.g. `session/update`):
         (None, Some(method)) => {
-            if method == "session/update"
+            if let Some(sink) = sink
+                && method == "session/update"
                 && let Some(params) = frame.params
                 && let Ok(notif) = serde_json::from_value::<SessionNotification>(params)
             {
@@ -585,7 +533,7 @@ fn handle_inbound_line(
                     });
                     return;
                 };
-                let sink_clone = Arc::clone(sink);
+                let sink_clone = sink.cloned();
                 let agent_id_clone = agent_id.clone();
                 // Mark current cancellation generation before awaiting so `session/cancel`
                 // immediately resolves pending permission requests with `Cancelled` per ACP spec!
@@ -598,7 +546,12 @@ fn handle_inbound_line(
                             let _ = changed;
                             PermissionOutcomeDecision::Cancelled
                         }
-                        dec = sink_clone.on_permission_request(normalized) => dec,
+                        dec = async {
+                            match sink_clone {
+                                Some(sink) => sink.on_permission_request(normalized).await,
+                                None => PermissionOutcomeDecision::Cancelled,
+                            }
+                        } => dec,
                     };
                     let outcome = match decision {
                         PermissionOutcomeDecision::Cancelled => RequestPermissionOutcome::Cancelled,
@@ -905,7 +858,7 @@ impl WorkerSession for StdioAcpSession {
         let next_gen = self.turn_cancel_tx.borrow().wrapping_add(1);
         let _ = self.turn_cancel_tx.send(next_gen);
         self.process.terminate_and_reap(PROCESS_REAP_GRACE).await?;
-        if let Some(owner) = self.owner.upgrade() {
+        if let Some(owner) = self.owner.as_ref().and_then(std::sync::Weak::upgrade) {
             owner.on_process_reaped(&self.agent_id)?;
         }
         self.stderr.finish().await;

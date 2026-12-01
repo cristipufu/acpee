@@ -31,7 +31,16 @@ pub enum Command {
     /// Show running worker agents, active tasks, and pending interrupts from the daemon.
     Status,
     /// List configured ACP coding agent harness profiles and binary availability.
-    Profiles,
+    Profiles {
+        /// Inspect this harness for available models and reasoning efforts.
+        profile: Option<String>,
+        /// Show effort choices for this model.
+        #[arg(long, requires = "profile")]
+        model: Option<String>,
+        /// Absolute project directory for workspace-specific harness options.
+        #[arg(long, requires = "profile")]
+        repo_root: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,7 +124,6 @@ impl Cli {
             fetch_daemon_status, run_coordinator_stdio_shim, run_worker_stdio_shim,
         };
         use crate::infra::profile_catalog::StaticProfileCatalog;
-        use crate::ports::profiles::ProfileCatalog;
         let state_dir = resolve_state_dir(self.state_dir);
 
         match self.command {
@@ -143,12 +151,22 @@ impl Cli {
                 let status = fetch_daemon_status(&state_dir).await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);
             }
-            Command::Profiles => {
+            Command::Profiles {
+                profile,
+                model,
+                repo_root,
+            } => {
                 let catalog = StaticProfileCatalog::with_builtins();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&crate::wire::encode(
-                        &catalog.list_with_health()
+                        &crate::app::profiles::list_profiles(
+                            &catalog,
+                            profile.as_deref(),
+                            model.as_deref(),
+                            repo_root.as_deref()
+                        )
+                        .await?
                     ))?
                 );
             }

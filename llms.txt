@@ -12,13 +12,13 @@
 - **Cross-Harness ACP Orchestration**: Spawn and steer `agy acp`, `claude-agent-acp`, `codex-acp`, `grok --no-auto-update --permission-mode auto agent stdio`, `opencode acp`, `gemini --acp`, and `goose acp` behind a unified profile registry.
 - **Stateless MCP 2.0 + Auto-Spawning Daemon**: Exposes stateless Streamable HTTP (`/mcp/coordinator` & `/mcp/worker`) backed by a persistent local Rust + SQLite (WAL) daemon that survives MCP host restarts, plus `acpee stdio` for `stdio`-only MCP hosts.
 - **Native Async Tasks & Multiplexing**: Supports `io.modelcontextprotocol/tasks` (`SEP-2663`), and `await_events` fan-out multiplexing across parallel worker groups.
-- **Bidirectional Loopback MCP (`ask_coordinator`)**: Automatically injects a scoped `/mcp/worker` MCP endpoint into every `session/new` call so sub-agents can ask the Coordinator questions mid-turn or return schema-validated `submit_structured_output` JSON.
+- **Bidirectional Loopback MCP (`ask_coordinator`)**: Automatically injects a scoped `/mcp/worker` MCP endpoint into each worker session so sub-agents can ask the Coordinator questions mid-turn or return schema-validated `submit_structured_output` JSON.
 - **Native harness permissions**. Every role uses its harness’s native tools and approval settings. acpee relays each ACP permission request to the coordinator, who can select a harness option or reject it.
 
 ## Coordinator MCP Tools
 
-1. `list_profiles`: Discover configured ACP agent harnesses, models, and health.
-2. `spawn_agents`: Batch-spawn builders, reviewers, or advisors. A new workspace takes an absolute `repo_root`. To review, pass `worktree_of` with the builder ID.
+1. `list_profiles`: List harness availability. Pass `profile` for current model and effort choices, then optionally `model` to get that model’s effort choices.
+2. `spawn_agents`: Batch-spawn builders, reviewers, or advisors with optional per-worker `model` and `effort`. A new workspace takes an absolute `repo_root`. To review, pass `worktree_of` with the builder ID.
 3. `dispatch_prompts`: Send instructions to one or many agents synchronously or asynchronously.
 4. `await_events`: Block until any watched agent finishes, fails, asks a question, or requests sandbox permission.
 5. `resolve_interrupt`: Approve/reject an ACP `session/request_permission` or answer a sub-agent's `ask_coordinator` question.

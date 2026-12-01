@@ -220,6 +220,7 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
             worktree_of: owner,
             group_id: None,
             model: None,
+            effort: None,
             system_prompt: None,
         }
     };
@@ -405,6 +406,7 @@ async fn failed_acp_spawn_rolls_back_git_worktree_leaving_zero_leaks() -> Result
             worktree_of: None,
             group_id: None,
             model: None,
+            effort: None,
             system_prompt: None,
         }])
         .await?;

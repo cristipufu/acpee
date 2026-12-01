@@ -4,6 +4,7 @@ mod commands;
 mod events;
 pub mod orchestrator;
 mod permissions;
+pub(crate) mod profiles;
 pub mod reactor;
 mod status;
 mod turns;

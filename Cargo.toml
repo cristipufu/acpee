@@ -1,6 +1,6 @@
 [package]
 name = "acpee"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Stateless MCP server and Rust daemon for orchestrating coding agents over Agent Client Protocol (ACP)."
 license = "MIT"
@@ -18,7 +18,7 @@ resolver = "3"
 shlex = "1"
 acpee-domain = { path = "src/domain" }
 serde_with = { version = "3", default-features = false, features = ["std", "macros"] }
-agent-client-protocol-schema = { version = "1.22", default-features = false }
+agent-client-protocol-schema = { version = "1.22", default-features = false, features = ["unstable_session_options"] }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
