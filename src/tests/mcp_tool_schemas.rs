@@ -112,7 +112,7 @@ fn coordinator_and_worker_mcp_tools_have_rich_self_documenting_schemas_and_instr
     let coord_instructions = coord_info.instructions.as_deref().unwrap_or("");
     assert!(
         coord_instructions.contains("Builder => Reviewer")
-            && coord_instructions.contains("requires_human_elicitation"),
+            && coord_instructions.contains("select_option"),
         "Coordinator ServerConfig.instructions must document workflows and interrupt safety rules"
     );
 

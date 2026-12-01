@@ -28,6 +28,10 @@ impl Fixture {
             std::env::current_exe()?,
             bin.join(format!("grok{}", std::env::consts::EXE_SUFFIX)),
         )?;
+        std::fs::hard_link(
+            bin.join(format!("grok{}", std::env::consts::EXE_SUFFIX)),
+            bin.join(format!("claude-agent-acp{}", std::env::consts::EXE_SUFFIX)),
+        )?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         let env_path =
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
@@ -39,10 +43,12 @@ impl Fixture {
     }
 
     async fn daemon(&self) -> Result<Child> {
+        std::fs::create_dir_all(self.state())?;
         let child = Command::new(BINARY)
             .arg("--state-dir")
             .arg(self.state())
-            .args(["daemon", "run", "--bind", "127.0.0.1:0"])
+            .args(["daemon", "run", "--background", "--bind", "127.0.0.1:0"])
+            .env("RUST_LOG", "acpee=info")
             .env("PATH", &self.env_path)
             .env("ACPEE_FIXTURE_SECRET", "must be scrubbed")
             .stdin(Stdio::null())
@@ -123,44 +129,61 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
             && inspection["pending_interrupt"]["id"] == permission["id"],
         "{inspection}"
     );
+    let transcript = inspection["transcript_tail"]
+        .as_array()
+        .context("missing transcript")?;
+    ensure!(transcript.iter().any(|entry| {
+        entry["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Starting build"))
+    }));
+    ensure!(transcript.iter().all(|entry| entry["kind"] != "stderr"));
+    let invalid = client
+        .request(
+            "tools/call",
+            json!({"name":"resolve_interrupt","arguments":{
+                "interrupt_id":permission["id"], "action":"select_option", "option_id":"unknown"
+            }}),
+        )
+        .await;
+    ensure!(invalid.is_err() || invalid.is_ok_and(|value| value["isError"] == true));
     client
         .call(
             "resolve_interrupt",
-            json!({"interrupt_id":permission["id"],"action":"allow_session"}),
+            json!({"interrupt_id":permission["id"],"action":"select_option","option_id":"always"}),
         )
         .await?;
 
     let snapshot = wait(client).await?;
     let permission = &snapshot["agents"][0]["pending_interrupt"];
     ensure!(
-        permission["kind"]["command_line"] == "git push"
-            && permission["kind"]["requires_human_elicitation"] == true,
+        permission["kind"]["command_line"] == "git push",
         "{snapshot}"
     );
-    let args = json!({"interrupt_id":permission["id"],"action":"allow_once"});
-    let elicit = client
-        .request(
-            "tools/call",
-            json!({"name":"resolve_interrupt","arguments":args}),
+    client
+        .call(
+            "resolve_interrupt",
+            json!({"interrupt_id":permission["id"],"action":"allow_once"}),
         )
         .await?;
-    ensure!(
-        elicit["inputRequests"]["permission"]["method"] == "elicitation/create",
-        "{elicit}"
-    );
-    ensure!(
-        fetch_daemon_status(&fixture.state()).await?["pending_interrupts"][0]["id"]
-            == permission["id"]
-    );
-    client.request("tools/call",json!({"name":"resolve_interrupt","arguments":args,
-        "requestState":elicit["requestState"],"inputResponses":{"permission":{"action":"accept","content":{"approve":true}}}})).await?;
-
     let snapshot = wait(client).await?;
     ensure!(
         snapshot["pending_interrupts"][0]["kind"]["question"] == "Which format?",
         "{snapshot}"
     );
     client.call("resolve_interrupt", json!({"interrupt_id":snapshot["pending_interrupts"][0]["id"],"action":"answer","answer":"JSON"})).await?;
+    let question = wait(client).await?;
+    let interrupt = &question["pending_interrupts"][0];
+    ensure!(
+        interrupt["kind"]["choices"] == json!(["Unit", "Integration", "Both"])
+            && interrupt["kind"]["context"] == "Choose test coverage."
+    );
+    client
+        .call(
+            "resolve_interrupt",
+            json!({"interrupt_id":interrupt["id"], "action":"answer","answer":"Both"}),
+        )
+        .await?;
     let snapshot = wait(client).await?;
     ensure!(
         snapshot["tasks"][0]["outcome"]["assistant_text"] == "finished turn 1",
@@ -219,7 +242,7 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
     ensure!(
         inspection["stderr_tail"]
             .as_str()
-            .is_some_and(|s| s.contains("fixture initialized"))
+            .is_some_and(|s| s.len() <= 8192 && s.contains("end of noisy stderr"))
     );
     client
         .call(
@@ -285,7 +308,35 @@ async fn verify_auth(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn verify_detached_startup_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("acpee.db"))?;
+    let result = Command::new(BINARY)
+        .arg("--state-dir")
+        .arg(dir.path())
+        .arg("stdio")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(!result.status.success());
+    let log_path = dir.path().join("daemon.log");
+    let message = String::from_utf8(result.stderr)?;
+    ensure!(
+        message.contains("exited with") && message.contains(log_path.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    ensure!(std::fs::read_to_string(&log_path)?.contains("Daemon exited:"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(std::fs::metadata(log_path)?.permissions().mode() & 0o777 == 0o600);
+    }
+    Ok(())
+}
+
 async fn daemon_wire() -> Result<()> {
+    verify_detached_startup_failure().await?;
     let fixture = Fixture::new()?;
     let repo = fixture.root.path().join("repo");
     std::fs::create_dir(&repo)?;
@@ -301,6 +352,9 @@ async fn daemon_wire() -> Result<()> {
                 == 0o600
         );
     }
+    ensure!(
+        std::fs::read_to_string(fixture.state().join("daemon.log"))?.contains("acpee daemon ready")
+    );
     verify_auth(&fixture).await?;
     let mut client = fixture.coordinator()?;
     let id = exercise_session(&fixture, &mut client, &repo).await?;
@@ -348,15 +402,39 @@ async fn daemon_wire() -> Result<()> {
         snapshot["agents"][0]["id"] == id && snapshot["agents"][0]["status"] == "failed",
         "{snapshot}"
     );
+    let mut coordinator = fixture.coordinator()?;
+    let result = coordinator
+        .call(
+            "spawn_agents",
+            json!({"agents":[{
+                "name":"advisor","profile":"claude","role":"advisor","repo_root":repo
+            }]}),
+        )
+        .await?;
+    let advisor = result[0]["agent_id"]
+        .as_str()
+        .context("Claude fixture handshake")?;
+    let turns = coordinator
+        .call(
+            "dispatch_prompts",
+            json!({"items":[{"agent_id":advisor, "prompt":"check mode"}],
+        "wait_mode":"until_interrupt_or_done"}),
+        )
+        .await?;
+    ensure!(turns[0]["status"] == "completed", "{turns}");
+    coordinator.child.kill().await?;
     restarted.kill().await?;
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    if std::env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("grok")) {
-        peer::run().await
-    } else {
-        daemon_wire().await
+    match std::env::current_exe()?
+        .file_stem()
+        .and_then(|name| name.to_str())
+    {
+        Some("grok") => peer::run(false).await,
+        Some("claude-agent-acp") => peer::run(true).await,
+        _ => daemon_wire().await,
     }
 }

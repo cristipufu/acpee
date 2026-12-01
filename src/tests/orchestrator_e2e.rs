@@ -84,7 +84,7 @@ impl WorkerSession for ScriptedSession {
 
     async fn prompt(&self, prompt_text: String) -> Result<PromptTurnResult, AppError> {
         if prompt_text.contains("BUILD_FEATURE") {
-            // Request sandbox approval for running `cargo test` (escalates to Tier-2 Coordinator).
+            // Request sandbox approval for running `cargo test`.
             let decision = self
                 .sink
                 .on_permission_request(IncomingPermissionRequest {
@@ -258,7 +258,7 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
     let reviewer_id = reviewer.agent_id.clone();
     assert_eq!(reviewer.cwd, builder_wt);
     assert_ne!(builder_wt, repo_root);
-    // 1. Dispatch Builder; it should pause on Tier-2 `cargo test` sandbox approval!
+    // 1. Dispatch Builder; it should pause on the harness’s `cargo test` request!
     let dispatched = svc
         .turns
         .dispatch_prompts(
@@ -321,7 +321,23 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
             DispatchWaitMode::UntilInterruptOrDone,
         )
         .await?;
-    assert_eq!(review_tasks[0].status, TaskLifecycleStatus::Completed);
+    let review_request = review_tasks[0].pending_interrupt.as_ref().ok_or_else(|| {
+        AppError::Runtime("reviewer write request must reach the coordinator".into())
+    })?;
+    svc.permissions.resolve_interrupt(
+        &review_request.id,
+        InterruptResolution::Reject { reason: None },
+    )?;
+    let settled = svc
+        .status
+        .await_events(
+            Some(vec![reviewer_id.clone()]),
+            None,
+            WakeCondition::InterruptOrAllDone,
+            Duration::from_secs(5),
+        )
+        .await?;
+    assert_eq!(settled.tasks[0].status, TaskLifecycleStatus::Completed);
     let status = svc
         .status
         .snapshot(Some(std::slice::from_ref(&reviewer_id)), None)?;

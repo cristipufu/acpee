@@ -18,7 +18,7 @@ pub enum PermissionChoiceKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterruptKind {
-    /// Upstream Channel B: ACP `session/request_permission` gated by Tier-2 Coordinator or Tier-3 Human.
+    /// Upstream Channel B: ACP `session/request_permission` relayed to the coordinator.
     PermissionRequest {
         tool_kind: String,
         title: String,
@@ -26,8 +26,6 @@ pub enum InterruptKind {
 
         additional_paths: Vec<PathBuf>,
         command_line: Option<String>,
-        escalation_reason: String,
-        requires_human_elicitation: bool,
         options: Vec<PermissionChoice>,
     },
     /// Upstream Channel A: Loopback `/mcp/worker` `ask_coordinator` call mid-turn.
@@ -43,36 +41,16 @@ impl InterruptKind {
     pub fn validate_resolution(
         &self,
         resolution: &InterruptResolution,
-        human_confirmed: bool,
     ) -> Result<(), crate::error::DomainError> {
-        use crate::error::DomainError;
         match (self, resolution) {
-            (_, InterruptResolution::Reject { .. })
-            | (Self::WorkerQuestion { .. }, InterruptResolution::Answer { .. }) => Ok(()),
             (
-                Self::PermissionRequest {
-                    requires_human_elicitation,
-                    options,
-                    ..
-                },
-                InterruptResolution::AllowOnce | InterruptResolution::AllowSession,
-            ) => {
-                if *requires_human_elicitation && !human_confirmed {
-                    return Err(DomainError::InvalidInput(
-                        "this permission requires host elicitation".into(),
-                    ));
-                }
-                if !options
-                    .iter()
-                    .any(|option| option.kind == PermissionChoiceKind::AllowOnce)
-                {
-                    return Err(DomainError::InvalidInput(
-                        "the harness did not offer a one-time approval option".into(),
-                    ));
-                }
-                Ok(())
+                Self::WorkerQuestion { .. },
+                InterruptResolution::Answer { .. } | InterruptResolution::Reject { .. },
+            ) => Ok(()),
+            (Self::PermissionRequest { options, .. }, decision) => {
+                decision.permission_choice(options).map(|_| ())
             }
-            _ => Err(DomainError::InvalidInput(
+            _ => Err(crate::error::DomainError::InvalidInput(
                 "resolution does not apply to this interrupt type".into(),
             )),
         }
@@ -100,10 +78,9 @@ impl InterruptStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterruptResolution {
     AllowOnce,
-    AllowSession,
+    SelectOption { option_id: String },
     Reject { reason: Option<String> },
     Answer { text: String },
-    EscalateToHuman { reason: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -114,4 +91,36 @@ pub struct InterruptRecord {
     pub status: InterruptStatus,
     pub resolution: Option<InterruptResolution>,
     pub created_at_epoch_ms: i64,
+}
+
+impl InterruptResolution {
+    /// A rejection cancels the request when the harness offers no one-time denial.
+    pub fn permission_choice<'a>(
+        &self,
+        options: &'a [PermissionChoice],
+    ) -> Result<Option<&'a PermissionChoice>, crate::error::DomainError> {
+        let choice = match self {
+            Self::SelectOption { option_id } => {
+                options.iter().find(|item| item.option_id == *option_id)
+            }
+            Self::AllowOnce => options
+                .iter()
+                .find(|item| item.kind == PermissionChoiceKind::AllowOnce),
+            Self::Reject { .. } => {
+                return Ok(options
+                    .iter()
+                    .find(|item| item.kind == PermissionChoiceKind::RejectOnce));
+            }
+            Self::Answer { .. } => {
+                return Err(crate::error::DomainError::InvalidInput(
+                    "a permission request requires a permission choice".into(),
+                ));
+            }
+        };
+        choice.map(Some).ok_or_else(|| {
+            crate::error::DomainError::InvalidInput(
+                "the harness did not offer that permission option".into(),
+            )
+        })
+    }
 }

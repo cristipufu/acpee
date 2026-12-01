@@ -8,21 +8,16 @@ use super::events::{EventClock, EventCursor};
 use super::reactor::{InterruptReactor, PendingInterruptTicket};
 use super::views::{AgentInspection, AwaitEventsSnapshot};
 use crate::domain::agent::{
-    AgentInfo, AgentRecord, AgentStatus, RolePreset, StructuredReport, TranscriptEntry,
-    TranscriptKind,
+    AgentInfo, AgentRecord, AgentStatus, StructuredReport, TranscriptEntry, TranscriptKind,
 };
 use crate::domain::error::DomainError;
 use crate::domain::ids::{AgentId, GroupId, InterruptId, TaskId, WorkerToken};
-use crate::domain::interrupt::{
-    InterruptKind, InterruptRecord, InterruptResolution, InterruptStatus,
-};
-use crate::domain::policy::PermissionScope;
+use crate::domain::interrupt::{InterruptRecord, InterruptResolution, InterruptStatus};
 use crate::domain::ring_buffer::ByteBoundedRing;
 use crate::ports::error::AppError;
 use crate::ports::repository::StateRepository;
 use crate::ports::runtime::{PromptTurnResult, WorkerSession};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedRwLockReadGuard, watch};
@@ -36,7 +31,6 @@ struct LiveWorker {
     transcript: ByteBoundedRing<TranscriptEntry>,
     latest_plan: Option<String>,
     latest_report: Option<StructuredReport>,
-    approvals: HashSet<PermissionScope>,
     activity: WorkerActivity,
 }
 
@@ -56,7 +50,6 @@ impl LiveWorker {
             transcript: ByteBoundedRing::new(MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_BYTES),
             latest_plan: None,
             latest_report: None,
-            approvals: HashSet::new(),
             activity: WorkerActivity::default(),
         }
     }
@@ -455,23 +448,7 @@ impl WorkerRegistry {
         worker.latest_report = Some(report);
         Ok(())
     }
-    pub(super) fn permission_context(&self, id: &AgentId) -> Option<(RolePreset, PathBuf)> {
-        self.workers()
-            .get(id)
-            .map(|w| (w.record.info.role, w.record.info.cwd.clone()))
-    }
-    pub(super) fn has_approval(&self, id: &AgentId, scope: &PermissionScope) -> bool {
-        self.workers()
-            .get(id)
-            .is_some_and(|w| w.approvals.contains(scope))
-    }
-    pub(super) fn remember_approval(&self, id: &AgentId, scope: PermissionScope) {
-        if let Some(worker) = self.workers().get_mut(id) {
-            worker.approvals.insert(scope);
-        }
-    }
-
-    pub(super) fn pending_interrupt(&self, id: &InterruptId) -> Result<InterruptRecord, AppError> {
+    fn pending_interrupt(&self, id: &InterruptId) -> Result<InterruptRecord, AppError> {
         let record = self
             .repo
             .get_interrupt(id)?
@@ -482,33 +459,14 @@ impl WorkerRegistry {
         Ok(record)
     }
 
-    pub(super) fn require_human(&self, id: &InterruptId) -> Result<InterruptRecord, AppError> {
-        let _lifecycle = self.lifecycle();
-        let mut record = self.pending_interrupt(id)?;
-        let InterruptKind::PermissionRequest {
-            requires_human_elicitation,
-            ..
-        } = &mut record.kind
-        else {
-            return Err(
-                DomainError::InvalidInput("only a permission can be escalated".into()).into(),
-            );
-        };
-        *requires_human_elicitation = true;
-        self.repo.upsert_interrupt(&record)?;
-        self.events.transition(&record.agent_id);
-        Ok(record)
-    }
-
     pub(super) fn resolve_interrupt(
         &self,
         id: &InterruptId,
         resolution: InterruptResolution,
-        human: bool,
     ) -> Result<InterruptRecord, AppError> {
         let _lifecycle = self.lifecycle();
         let mut record = self.pending_interrupt(id)?;
-        record.kind.validate_resolution(&resolution, human)?;
+        record.kind.validate_resolution(&resolution)?;
         record.status = InterruptStatus::Resolved;
         record.resolution = Some(resolution.clone());
         self.save_interrupt(&record)?;

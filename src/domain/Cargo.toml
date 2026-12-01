@@ -8,7 +8,6 @@ publish = false
 path = "mod.rs"
 
 [dependencies]
-shlex = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 

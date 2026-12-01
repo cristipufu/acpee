@@ -8,12 +8,11 @@
 
 ```mermaid
 flowchart LR
-    Human["Human User"] <-->|"Chat & Elicitation UI"| Host["Coordinator Agent (MCP Host)"]
+    Human["Human User"] <-->|"Chat"| Host["Coordinator Agent (MCP Host)"]
     Host <-->|"Stateless MCP HTTP or acpee stdio<br/>/mcp/coordinator"| Daemon["acpee Background Daemon"]
 
     subgraph Core["Stateful Supervisor Core (Tokio + SQLite WAL)"]
         Daemon --> Reactor["Task & Interrupt Reactor"]
-        Daemon --> Policy["3-Tier Permission Gatekeeper"]
         Daemon --> Worktree["Git Worktree Manager"]
     end
 
@@ -33,7 +32,7 @@ flowchart LR
 
 ---
 
-The `acpee-domain` crate owns IDs, permission policy, and lifecycle transitions. The daemon composes separate services for workspaces, turns, permissions, and status over the runtime, workspace, profile, and repository ports. The HTTP, MCP, and SQLite adapters share their JSON representations in `src/wire`.
+The `acpee-domain` crate owns IDs, interrupt resolution, and lifecycle transitions. The daemon composes separate services for workspaces, turns, permissions, and status over the runtime, workspace, profile, and repository ports. The HTTP, MCP, and SQLite adapters share their JSON representations in `src/wire`.
 
 ## 2. Headless ACP Capabilities (`acpx` Model)
 
@@ -46,21 +45,16 @@ The harness runs its native tools in the assigned working directory. acpee media
 
 ---
 
-## 3. Bidirectional Communication & 3-Tier Approvals
+## 3. Bidirectional Communication
 
 ### Upstream Channel 1: Loopback Worker MCP (`/mcp/worker`)
 When calling `session/new`, `acpee` injects a per-worker loopback MCP server entry (`http://127.0.0.1:<port>/mcp/worker` with a scoped bearer token) into `mcpServers`. Sub-agents gain:
 1. `ask_coordinator(question, choices?, context?)` — pauses the worker's tool call, emits a `question` interrupt to the Coordinator, and returns the Coordinator's answer inline without ending the ACP turn.
 2. `submit_structured_output(verdict?, findings[], summary)` — emits schema-validated JSON results for Reviewers and Advisors.
 
-### Upstream Channel 2: 3-Tier `session/request_permission` Gatekeeper
-1. **Tier 1 — Fast-Path Role Policy (0ms, 0 LLM tokens)**:
-   - The `reviewer` and `advisor` policies reject reported writes and shell execution.
-   - The `builder` policy allows reported reads and edits with known in-workspace locations. Build and test commands require coordinator review. The `custom` role delegates ordinary requests to the coordinator.
-2. **Tier 2 — Coordinator-in-the-Loop (`await_events` / `resolve_interrupt`)**:
-   - Unmatched requests pause the ACP RPC and surface a `permission` interrupt to the Coordinator LLM, allowing it to approve (`allow_once`, `allow_session`) or reject with guidance on the user's behalf.
-3. **Tier 3 — Human Escalation (MCP Elicitation / MRTR)**:
-   - When the coordinator calls `resolve_interrupt` on a high-impact permission, the daemon returns an MCP form elicitation. Explicit escalation also requires the form. The host echoes signed, interrupt-specific request state and the human decision. An accepted form approving the invocation grants one use. Declining rejects it. A host without multi-round form support can reject the request or cancel the turn.
+### Harness permission requests
+
+All roles use the same native harness permissions. The harness decides which tools can run, applies its sandbox or classifier where available, and emits `session/request_permission` when it needs a decision. acpee forwards the offered options to the coordinator. With `resolve_interrupt`, the coordinator can select the exact `option_id`, approve once, or reject. The harness defines how long a selected approval lasts. Cancelling the turn also cancels its pending request.
 
 ---
 

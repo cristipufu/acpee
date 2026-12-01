@@ -246,8 +246,10 @@ fn acquire_daemon_lock(state_dir: &Path) -> Result<std::fs::File, AppError> {
         .read(true)
         .write(true)
         .open(state_dir.join("daemon.lock"))?;
-    file.try_lock()
-        .map_err(|e| AppError::Runtime(format!("cannot own daemon state directory: {e}")))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => AppError::DaemonAlreadyRunning,
+        std::fs::TryLockError::Error(error) => AppError::Io(error),
+    })?;
     Ok(file)
 }
 

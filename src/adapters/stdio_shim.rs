@@ -21,14 +21,24 @@ pub async fn ensure_daemon_running(state_dir: &Path) -> Result<DaemonDiscoveryIn
     }
 
     super::daemon_http::create_state_directory(state_dir)?;
+    let log_path = super::daemon_log::path(state_dir);
+    // Verify the destination before detaching, so open failures reach the caller.
+    super::daemon_log::DaemonLog::open(state_dir)
+        .map_err(|e| AppError::Runtime(format!("cannot open {}: {e}", log_path.display())))?;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--state-dir")
         .arg(state_dir)
-        .args(["daemon", "run", "--bind", DEFAULT_DAEMON_BIND])
+        .args([
+            "daemon",
+            "run",
+            "--background",
+            "--bind",
+            DEFAULT_DAEMON_BIND,
+        ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -43,19 +53,43 @@ pub async fn ensure_daemon_running(state_dir: &Path) -> Result<DaemonDiscoveryIn
         cmd.as_std_mut().creation_flags(DETACHED_BACKGROUND_FLAGS);
     }
 
-    let _child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| AppError::Runtime(format!("failed to auto-spawn acpee daemon: {e}")))?;
 
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::Runtime("missing daemon startup stderr".into()))?;
+    let startup_errors = crate::infra::stderr_tail::StderrTail::capture(stderr);
     let deadline = tokio::time::Instant::now() + DAEMON_BOOT_TIMEOUT;
     loop {
         if let Some(info) = probe_existing_daemon(state_dir).await {
             return Ok(info);
         }
+        if let Some(status) = child.try_wait()?
+            && !status.success()
+        {
+            startup_errors.finish().await;
+            let detail = startup_errors.text();
+            if !detail.is_empty() {
+                use std::io::Write;
+                writeln!(
+                    super::daemon_log::DaemonLog::open(state_dir)?,
+                    "{}",
+                    detail.trim_end()
+                )?;
+            }
+            return Err(AppError::Runtime(format!(
+                "auto-spawned acpee daemon exited with {status}. See {}",
+                log_path.display()
+            )));
+        }
         if tokio::time::Instant::now() >= deadline {
-            return Err(AppError::Runtime(
-                "timed out waiting for auto-spawned acpee daemon to become healthy".into(),
-            ));
+            return Err(AppError::Runtime(format!(
+                "timed out waiting for auto-spawned acpee daemon to become healthy. See {}",
+                log_path.display()
+            )));
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }

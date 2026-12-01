@@ -48,8 +48,6 @@ pub(crate) enum InterruptKindDto {
         #[serde(default)]
         additional_paths: Vec<PathBuf>,
         command_line: Option<String>,
-        escalation_reason: String,
-        requires_human_elicitation: bool,
         #[serde_as(as = "Vec<JsonModel>")]
         options: Vec<PermissionChoice>,
     },
@@ -69,10 +67,9 @@ json_model!(InterruptKind, InterruptKindDto, serialize, deserialize);
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum InterruptResolutionDto {
     AllowOnce,
-    AllowSession,
+    SelectOption { option_id: String },
     Reject { reason: Option<String> },
     Answer { text: String },
-    EscalateToHuman { reason: Option<String> },
 }
 json_model!(
     InterruptResolution,

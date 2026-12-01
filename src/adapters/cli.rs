@@ -41,6 +41,9 @@ pub enum DaemonAction {
         /// Local bind address for stateless MCP HTTP (/mcp/coordinator and /mcp/worker).
         #[arg(long, default_value = "127.0.0.1:43170")]
         bind: SocketAddr,
+        /// Write daemon diagnostics to its private state directory.
+        #[arg(long, hide = true)]
+        background: bool,
     },
 }
 
@@ -88,6 +91,24 @@ pub fn resolve_state_dir(override_dir: Option<PathBuf>) -> PathBuf {
 }
 
 impl Cli {
+    pub fn init_logging(&self) -> std::io::Result<()> {
+        if let Command::Daemon {
+            action: DaemonAction::Run {
+                background: true, ..
+            },
+        } = self.command
+        {
+            let state_dir = resolve_state_dir(self.state_dir.clone());
+            super::daemon_log::init(&state_dir)?;
+        } else {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_writer(std::io::stderr)
+                .init();
+        }
+        Ok(())
+    }
+
     pub async fn run(self) -> anyhow::Result<()> {
         use super::daemon_http::run_daemon;
         use super::stdio_shim::{
@@ -105,10 +126,19 @@ impl Cli {
                 run_worker_stdio_shim().await?;
             }
             Command::Daemon {
-                action: DaemonAction::Run { bind },
-            } => {
-                run_daemon(bind, &state_dir).await?;
-            }
+                action: DaemonAction::Run { bind, background },
+            } => match run_daemon(bind, &state_dir).await {
+                Err(crate::ports::error::AppError::DaemonAlreadyRunning) if background => (),
+                Err(error) if background => {
+                    use std::io::Write;
+                    writeln!(
+                        super::daemon_log::DaemonLog::open(&state_dir)?,
+                        "Daemon exited: {error}"
+                    )?;
+                    return Err(error.into());
+                }
+                result => result?,
+            },
             Command::Status => {
                 let status = fetch_daemon_status(&state_dir).await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);

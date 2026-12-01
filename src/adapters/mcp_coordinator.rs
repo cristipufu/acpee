@@ -1,16 +1,13 @@
-use super::human_confirmation::HumanConfirmation;
 use crate::app::orchestrator::{
     DispatchPromptItem, DispatchWaitMode, OrchestratorService, SpawnAgentRequest, SteerOperation,
     WakeCondition,
 };
 use crate::domain::ids::{AgentId, GroupId, InterruptId};
-use crate::domain::interrupt::{InterruptKind, InterruptResolution};
+use crate::domain::interrupt::InterruptResolution;
 use crate::ports::workspace::MergeStrategy;
 use crate::wire::JsonModel;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::tool::{InputResponses, RequestState};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::CallToolResponse;
 use rmcp::model::{
     CallToolResult, CancelTaskParams, ContentBlock, GetTaskResult, Implementation,
     ServerCapabilities, ServerConfig, UpdateTaskParams,
@@ -46,14 +43,13 @@ const COORDINATOR_INSTRUCTIONS: &str = "\
    - Spawn a reviewer on each builder with `worktree_of`. After review, land the verified worktree via `merge_worktree`.
 
 3. **Multi-Harness Refactor / Security Advisors => Aggregate Findings**
-   - Call `spawn_agents` with multiple `role: \"advisor\"` workers across distinct harnesses (e.g. `agy`, `claude`, `codex`, `grok`) sharing a `group_id`. Advisors use the real repository with a read-only ACP permission policy.
+   - Call `spawn_agents` with multiple `role: \"advisor\"` workers across distinct harnesses (e.g. `agy`, `claude`, `codex`, `grok`) sharing a `group_id`. Advisors use the shared repository by default. Give them review instructions.
    - Dispatch the audit prompt (`wait_mode: \"async\"`) asking each advisor to call `submit_structured_output`, await settlement with `await_events`, and synthesize all `structured_report.findings`.
 
 ## Handling `pending_interrupts` Safely
 - `kind == \"worker_question\"`: The worker called `ask_coordinator` mid-turn. Reply via `resolve_interrupt(action: \"answer\", answer: \"...\")`.
 - `kind == \"permission_request\"`: The worker paused on `session/request_permission`.
-  - When `requires_human_elicitation == false` (e.g. running project tests/builds inside the worker's worktree): inspect `command_line` / `target_path` and approve (`\"allow_once\"` or `\"allow_session\"`) or `\"reject\"` on the user's behalf.
-  - When `requires_human_elicitation == true` (high-risk ops like `git push`, `gh pr merge`, `curl`, `sudo`, or `.env`/`.ssh` access): DO NOT auto-approve—use `escalate_to_human` to request confirmation through the MCP host.";
+  - Inspect the harness options. Use `select_option` with its exact `option_id`, or use `allow_once` or `reject`.";
 
 /// Parameters for `spawn_agents`.
 #[serde_as]
@@ -117,14 +113,12 @@ const fn default_await_timeout_secs() -> u64 {
 pub enum InterruptAction {
     /// Approve a `permission_request` for this single tool invocation only.
     AllowOnce,
-    /// Approve a `permission_request` and remember approval for the same declared command, locations and tool kind for the remainder of this worker's session.
-    AllowSession,
+    /// Return the specified ACP permission option to the harness.
+    SelectOption,
     /// Deny a `permission_request` or decline a `worker_question` (include `reason` so the worker can adjust course).
     Reject,
     /// Reply to a `worker_question` from `ask_coordinator` (requires the `answer` field).
     Answer,
-    /// Record that human confirmation is required before proceeding (include `reason`).
-    EscalateToHuman,
 }
 
 /// Flat, strict-JSON-Schema-friendly parameters for `resolve_interrupt` (avoids `oneOf` flattening ambiguity).
@@ -135,12 +129,14 @@ pub struct ResolveInterruptParams {
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "String")]
     pub interrupt_id: InterruptId,
-    /// Decision to apply: `"allow_once"`, `"allow_session"`, `"reject"`, `"answer"` (for `worker_question`), or `"escalate_to_human"`.
+    /// How to resolve the pending worker question or permission request.
     pub action: InterruptAction,
     /// Required when `action` is `"answer"`. Exact response text delivered inline to the sub-agent's paused `ask_coordinator` call.
     #[serde(default)]
     pub answer: Option<String>,
-    /// Optional explanation when `action` is `"reject"` or `"escalate_to_human"`.
+    /// Exact harness option ID for the select_option action.
+    pub option_id: Option<String>,
+    /// Optional explanation for rejecting a request.
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -149,7 +145,9 @@ impl ResolveInterruptParams {
     fn into_resolution(self) -> Result<(InterruptId, InterruptResolution), String> {
         let resolution = match self.action {
             InterruptAction::AllowOnce => InterruptResolution::AllowOnce,
-            InterruptAction::AllowSession => InterruptResolution::AllowSession,
+            InterruptAction::SelectOption => InterruptResolution::SelectOption {
+                option_id: self.option_id.ok_or("select_option requires option_id")?,
+            },
             InterruptAction::Reject => InterruptResolution::Reject {
                 reason: self.reason,
             },
@@ -163,9 +161,6 @@ impl ResolveInterruptParams {
                     })?;
                 InterruptResolution::Answer { text }
             }
-            InterruptAction::EscalateToHuman => InterruptResolution::EscalateToHuman {
-                reason: self.reason,
-            },
         };
         Ok((self.interrupt_id, resolution))
     }
@@ -233,7 +228,6 @@ pub struct MergeWorktreeParams {
 pub struct CoordinatorMcpServer {
     orchestrator: Arc<OrchestratorService>,
     task_manager: TaskManager,
-    confirmation: HumanConfirmation,
     tool_router: ToolRouter<Self>,
 }
 
@@ -244,7 +238,6 @@ impl CoordinatorMcpServer {
         Self {
             orchestrator,
             task_manager,
-            confirmation: HumanConfirmation::new(),
             tool_router: Self::tool_router(),
         }
     }
@@ -268,7 +261,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "spawn_agents",
         title = "Spawn ACP Sub-Agents",
-        description = "Launch one or more stateful ACP coding agent sessions (`builder`, `reviewer`, `advisor`, or `custom`). Builders automatically get isolated `git_worktree` branches so parallel workers never overwrite each other. Set worktree_of to the builder ID to launch a reviewer in that directory. Reviewers and advisors use a read-only ACP permission policy. Returns one result per input, containing an agent_id or error. Automatically injects loopback MCP tools (`ask_coordinator`, `submit_structured_output`) into every spawned session.",
+        description = "Launch one or more stateful ACP coding agent sessions (`builder`, `reviewer`, `advisor`, or `custom`). Builders automatically get isolated `git_worktree` branches so parallel workers never overwrite each other. Set worktree_of to the builder ID to launch a reviewer in that directory. All roles use the same harness permissions. Returns one result per input, containing an agent_id or error. Automatically injects loopback MCP tools (`ask_coordinator`, `submit_structured_output`) into every spawned session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -359,7 +352,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "resolve_interrupt",
         title = "Resolve Sub-Agent Permission or Question",
-        description = "Unblock a worker paused in `awaiting_interrupt` / `input_required` state. For `kind: \"worker_question\"`, pass `action: \"answer\"` with `answer: \"...\"`. For `kind: \"permission_request\"`, inspect `command_line`, `target_path`, and `requires_human_elicitation`: approve safe worktree actions on the user's behalf (`\"allow_once\"` or `\"allow_session\"`), `\"reject\"` out-of-scope mutations with a `reason`, and use `escalate_to_human` for MCP host confirmation when `requires_human_elicitation: true`. After resolving, call `await_events` to wait for the resumed turn to finish.",
+        description = "Resume a paused worker. Answer questions with answer, or resolve a harness permission request with select_option and its exact option_id, allow_once, or reject. The harness defines the scope of each offered option.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -370,57 +363,16 @@ impl CoordinatorMcpServer {
     async fn resolve_interrupt(
         &self,
         Parameters(params): Parameters<ResolveInterruptParams>,
-        RequestState(state): RequestState,
-        InputResponses(responses): InputResponses,
-    ) -> Result<CallToolResponse, McpError> {
+    ) -> Result<CallToolResult, McpError> {
         let (id, resolution) = params
             .into_resolution()
             .map_err(|e| McpError::invalid_params(e, None))?;
-        let failure =
-            |e: crate::ports::error::AppError| McpError::invalid_params(e.to_string(), None);
-        if let Some(state) = state {
-            let approved = self
-                .confirmation
-                .read_answer(&id, &state, responses.as_ref())?;
-            let record = self
-                .orchestrator
-                .permissions
-                .resolve_human_permission(&id, approved)
-                .map_err(failure)?;
-            return Ok(json_result(&record)?.into());
-        }
-        let mut record = self
-            .orchestrator
-            .permissions
-            .pending_interrupt(&id)
-            .map_err(failure)?;
-        if matches!(resolution, InterruptResolution::EscalateToHuman { .. }) {
-            record = self
-                .orchestrator
-                .permissions
-                .require_human(&id)
-                .map_err(failure)?;
-        }
-        if matches!(
-            record.kind,
-            InterruptKind::PermissionRequest {
-                requires_human_elicitation: true,
-                ..
-            }
-        ) && matches!(
-            resolution,
-            InterruptResolution::EscalateToHuman { .. }
-                | InterruptResolution::AllowSession
-                | InterruptResolution::AllowOnce
-        ) {
-            return Ok(self.confirmation.request(&record)?.into());
-        }
         let record = self
             .orchestrator
             .permissions
             .resolve_interrupt(&id, resolution)
-            .map_err(failure)?;
-        Ok(json_result(&record)?.into())
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
+        json_result(&record)
     }
 
     #[tool(

@@ -30,7 +30,7 @@ impl McpClient {
 
     pub async fn request(&mut self, method: &str, mut params: Value) -> Result<Value> {
         params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}});
+            "io.modelcontextprotocol/clientCapabilities":{}});
         self.sequence += 1;
         let frame = json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params});
         self.input

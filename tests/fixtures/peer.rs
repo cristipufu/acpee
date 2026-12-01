@@ -11,6 +11,8 @@ struct Peer {
     output: Stdout,
     worker_server: Value,
     turns: usize,
+    claude: bool,
+    auto_selected: bool,
 }
 
 impl Peer {
@@ -48,8 +50,13 @@ impl Peer {
             "options":[{"optionId":"always","name":"Always allow","kind":"allow_always"},
                        {"optionId":"once","name":"Allow once","kind":"allow_once"}]})).await?;
         ensure!(
-            reply["result"]["outcome"]["optionId"] == "once",
-            "expected scoped allow_once response: {reply}"
+            reply["result"]["outcome"]["optionId"]
+                == if command == "cargo test" {
+                    "always"
+                } else {
+                    "once"
+                },
+            "unexpected permission response: {reply}"
         );
         Ok(())
     }
@@ -99,6 +106,14 @@ impl Peer {
             result["content"][0]["text"] == "JSON",
             "unexpected coordinator answer {result}"
         );
+        let answer = client.request("tools/call", json!({
+            "name":"ask_coordinator",
+            "arguments":{"question":"Which check?", "choices":["Unit","Integration","Both"], "context":"Choose test coverage."}
+        })).await?;
+        ensure!(
+            answer["content"][0]["text"] == "Both",
+            "unexpected choice {answer}"
+        );
         client
             .call(
                 "submit_structured_output",
@@ -119,12 +134,16 @@ impl Peer {
                 ensure!(invalid["error"]["code"] == -32602);
                 self.update(json!({"sessionUpdate":"tool_call","toolCallId":"build","title":"Starting build"})).await?;
                 self.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"build","title":"Checking build"})).await?;
-                self.permission("cargo test").await?;
+                let mut stderr = tokio::io::stderr();
+                stderr.write_all(&vec![b'x'; 300 * 1024]).await?;
+                stderr.write_all(b"end of noisy stderr\n").await?;
+                stderr.flush().await?;
                 self.permission("cargo test").await?;
                 self.permission("git push").await?;
                 self.update(json!({"sessionUpdate":"tool_call_update","toolCallId":"build","status":"completed"})).await?;
                 self.question().await?;
             }
+            "check mode" => ensure!(self.auto_selected, "expected Auto before first turn"),
             "cancel" => return self.await_cancellation().await,
             "progress" => {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -168,7 +187,20 @@ impl Peer {
                 }
                 Some("session/new") => {
                     self.worker_server = frame["params"]["mcpServers"][0].clone();
-                    json!({"sessionId":SESSION})
+                    if self.claude {
+                        json!({"sessionId":SESSION, "configOptions":[{"type":"select","id":"mode","name":"Permissions",
+                            "currentValue":"default", "options":[{"value":"default","name":"Manual"},
+                            {"value":"bypassPermissions", "name":"Bypass"}, {"value":"auto","name":"Auto"}]}]})
+                    } else {
+                        json!({"sessionId":SESSION})
+                    }
+                }
+                Some("session/set_config_option") if self.claude => {
+                    ensure!(
+                        frame["params"]["configId"] == "mode" && frame["params"]["value"] == "auto"
+                    );
+                    self.auto_selected = true;
+                    json!({"configOptions":[]})
                 }
                 Some("session/set_config_option") => {
                     self.emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported fixture model"}})).await?;
@@ -191,7 +223,7 @@ impl Peer {
     }
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run(claude: bool) -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--hold-lock") {
         let file = std::fs::File::create("descendant.lock")?;
         file.lock()?;
@@ -200,17 +232,25 @@ pub async fn run() -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         return Ok(());
     }
-    ensure!(
-        std::env::args()
-            .skip(1)
-            .eq(["--no-auto-update", "agent", "stdio"]),
-        "incorrect Grok profile arguments"
-    );
+    if !claude {
+        ensure!(
+            std::env::args().skip(1).eq([
+                "--no-auto-update",
+                "--permission-mode",
+                "auto",
+                "agent",
+                "stdio"
+            ]),
+            "incorrect Grok profile arguments"
+        );
+    }
     Peer {
         input: BufReader::new(tokio::io::stdin()).lines(),
         output: tokio::io::stdout(),
         worker_server: Value::Null,
         turns: 0,
+        claude,
+        auto_selected: false,
     }
     .run()
     .await

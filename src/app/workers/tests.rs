@@ -1,5 +1,6 @@
 use super::*;
-use crate::domain::agent::{AgentInfo, WorkspaceMode};
+use crate::domain::agent::{AgentInfo, RolePreset, WorkspaceMode};
+use crate::domain::interrupt::InterruptKind;
 use crate::domain::task::TaskLifecycleStatus;
 use crate::infra::sqlite_repo::SqliteStateRepository;
 use async_trait::async_trait;

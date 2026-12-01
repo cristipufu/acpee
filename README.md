@@ -30,7 +30,7 @@ Existing multi-model MCP servers either call raw LLM APIs without a real coding 
 
 1. **Builder ⇒ Reviewer Pipelines**: Have Codex implement a feature inside an isolated `git worktree`, then start Claude or Antigravity (`agy`) as a fresh `reviewer` in that same worktree. The reviewer reads the edited and untracked files directly.
 2. **Orchestrator ⇒ Fan-Out Builders ⇒ Reviewers**: Spawn parallel builders across isolated git worktrees, multiplex live questions and sandbox approvals through `await_events`, pair reviewers, and merge verified branches cleanly.
-3. **Orchestrator ⇒ Refactor Advisors ⇒ Aggregate Findings**: Fan out read-only architecture/security audits across `agy`, `claude`, `codex`, and `grok` concurrently with zero workspace duplication and schema-validated JSON output.
+3. **Orchestrator ⇒ Refactor Advisors ⇒ Aggregate Findings**: Request architecture/security audits across `agy`, `claude`, `codex`, and `grok` concurrently with zero workspace duplication and schema-validated JSON output.
 
 ---
 
@@ -38,15 +38,10 @@ Existing multi-model MCP servers either call raw LLM APIs without a real coding 
 
 - **Auto-Spawning Background Daemon + Stateless MCP 2.0**:
   - Runs a persistent local supervisor (`SQLite WAL` + cross-platform process-tree reaper) reachable over **Stateless Streamable HTTP** (`/mcp/coordinator`) and a lightweight **`acpee stdio`** shim—surviving client restarts and inspectable at any time via CLI.
-  - Built for MCP `2026-07-28` (`server/discover`, `SEP-2663` `io.modelcontextprotocol/tasks`, `SEP-2322` Multi Round-Trip Requests, and Elicitation) while remaining compatible with `2025-11-25` MCP hosts.
+  - Built for MCP `2026-07-28` (`server/discover`, `SEP-2663` `io.modelcontextprotocol/tasks`) while remaining compatible with `2025-11-25` MCP hosts.
 - **Bidirectional Sub-Agent Q&A via Loopback `mcpServers` Injection**:
   - Every `session/new` call automatically injects `acpee`'s scoped `/mcp/worker` endpoint (or `worker-stdio` fallback) into the sub-agent, giving workers `ask_coordinator` (mid-turn clarification without dropping context) and `submit_structured_output`.
-- **`acpx`-Inspired Headless Capabilities & 3-Tier ACP Permission Policy**:
-  - Advertises `readTextFile: false`, `writeTextFile: false`, and `terminal: false` by default during ACP `initialize` so each harness uses its own tools. The harness and operating system control filesystem and shell access. A reviewer starts in its builder’s worktree under the read-only ACP permission policy.
-  - Intercepts every ACP `session/request_permission` through three tiers:
-    1. **Tier 1 (0ms Policy)**: Auto-allow/deny based on role preset (`builder`, `reviewer`, `advisor`, `custom`) with lexical path-traversal protection and `shlex` shell pipeline inspection.
-    2. **Tier 2 (Coordinator-in-the-Loop)**: Surfaces pending sandbox requests to the Coordinator LLM via `await_events` / `resolve_interrupt` to approve on your behalf.
-    3. **Tier 3 (Human Escalation)**: Requires a host elicitation response for high-impact requests such as `git push`, network or privilege tools, and credential paths.
+- **Harness permissions**. Each harness runs its own tools with its native approval settings and sandbox, where available. All roles have the same permissions. If a harness asks for approval, the coordinator receives its choices through `await_events` and replies with `resolve_interrupt`.
 - **Cross-Platform Process & Path Hygiene (Linux / macOS / Windows)**:
   - Unix process-group isolation (`setpgid` + `-pgid` `SIGTERM`/`SIGKILL` reaping) and Windows headless workers in kill-on-close Job Objects, `PATHEXT` `.cmd`/`.exe` shim discovery, and `\\?\` verbatim path normalization for Git for Windows.
 
@@ -58,13 +53,13 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 
 | Profile | Underlying ACP Command | Notes |
 | :--- | :--- | :--- |
-| `agy` | `agy acp` | Native Antigravity CLI ACP server |
-| `claude` | `claude-agent-acp` | Official ACP adapter for Claude Code |
-| `codex` | `codex-acp` | Official ACP adapter for OpenAI Codex CLI |
-| `grok` | `grok --no-auto-update agent stdio` | [Native Grok Build ACP server](https://docs.x.ai/build/cli/headless-scripting) |
-| `gemini` | `gemini --acp` | Native Gemini CLI ACP server |
-| `opencode` | `opencode acp` | Native OpenCode ACP server |
-| `goose` | `goose acp` | Native Block Goose ACP server |
+| `agy` | `agy acp --sandbox --dangerously-skip-permissions` | Automatic tool approval inside the native terminal sandbox |
+| `claude` | `claude-agent-acp` | Prefers the advertised Auto classifier, then Bypass Permissions or Accept Edits |
+| `codex` | `codex-acp` | Uses the adapter’s configured permission profile or its default Auto Review mode |
+| `grok` | `grok --no-auto-update --permission-mode auto agent stdio` | [Native Grok Build ACP server](https://docs.x.ai/build/cli/headless-scripting) |
+| `gemini` | `gemini --acp --approval-mode=yolo` | Native Gemini CLI ACP server |
+| `opencode` | `opencode acp` | Uses native project and agent permission rules |
+| `goose` | `goose acp` | Autonomous mode (`GOOSE_MODE=auto`) |
 
 ---
 
@@ -77,7 +72,7 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 | `spawn_agents` | Start workers in `shared`, `git_worktree`, or `temp_clone` workspaces, or attach a fresh harness to a builder with `worktree_of` |
 | `dispatch_prompts` | Send task instructions to existing worker sessions (`async` or `until_interrupt_or_done`) |
 | `await_events` | Multiplexed barrier waiting for completions, `ask_coordinator` questions, or permission interrupts |
-| `resolve_interrupt` | Approve/reject ACP sandbox requests on the user's behalf, answer worker questions, or escalate to human |
+| `resolve_interrupt` | Choose a harness permission option or answer a worker question |
 | `steer_or_cancel` | Cancel active turns (`session/cancel`), switch modes/models, or kill worker process trees |
 | `inspect_agent` | Inspect current tool activity, pending questions, changed filenames, plan, latest report, transcript, and stderr |
 | `merge_worktree` | Land verified worktree changes (`merge_no_ff`, `cherry_pick`, or `discard`) |
@@ -113,7 +108,7 @@ acpee profiles
 
 1. **Connect.** Add `acpee stdio` to the coordinator’s MCP servers. It starts and authenticates to the local daemon.
 2. **Build.** Call `spawn_agents` with `role: "builder"` and an absolute `repo_root`. Send instructions to its `agent_id` with `dispatch_prompts`.
-3. **Review.** Spawn a fresh harness with `role: "reviewer"` and `worktree_of` set to the builder’s ID. It reads the same files. Answer worker questions with `resolve_interrupt`.
+3. **Review.** Spawn a fresh harness with `role: "reviewer"` and `worktree_of` set to the builder’s ID. It sees the same files and has the same permissions. Include review-only instructions in its prompt when you want findings without edits.
 4. **Merge.** Call `merge_worktree` on the builder. Merge and cherry-pick require a `git_worktree`. Cleanup closes idle attached sessions.
 
 Batch results follow input order. Each entry contains an `agent_id` or its name, profile, and error. Failed launches roll back newly provisioned workspaces. A failed reviewer launch preserves the builder’s worktree.
@@ -130,7 +125,9 @@ Batch results follow input order. Each entry contains an `agent_id` or its name,
 
 ### Permissions and daemon state
 
-- **Approvals.** ACP requests for commands such as `cargo test` require coordinator review. Session approval covers the exact command, tool kind, and locations. Each invocation gets a one-time approval. High-impact requests stay paused for human confirmation through a multi-round MCP form, rejection, or cancellation.
+- **Approvals.** Only a harness permission request pauses work for approval. Choose one of its `option_id` values with `select_option`, or use `allow_once` or `reject`. The harness controls the scope of its approval options.
+- **Questions.** Workers can call `ask_coordinator` with a free-text question or a list of choices. Reply with `resolve_interrupt` using `action: "answer"` and the answer text.
+- **Diagnostics.** The detached daemon keeps a 256 KiB `daemon.log` in the state directory. Each live worker has a separate 8 KiB stderr tail in `inspect_agent`.
 - **Direct HTTP.** Read the loopback address (`bind`) and `coordinator_token` from `daemon.json`. Send the bearer token on `/mcp/coordinator` and `/v1/status`. Keep the state directory private. The discovery file uses mode `0600` on Unix.
 - **Workers.** The environment allowlist includes OS paths, locale, and profile-specific credentials and configuration. Harnesses can also use their stored credentials.
 - **Restart.** The daemon checks process identities, marks unfinished work failed, cancels pending interrupts, and preserves worktrees. Previews and stderr live in memory. Terminal tasks are retained for 30 days.

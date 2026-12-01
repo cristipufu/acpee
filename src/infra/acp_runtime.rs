@@ -9,7 +9,6 @@ use crate::ports::runtime::{
     RuntimeEventSink, SpawnSessionSpec, WorkerSession,
 };
 use agent_client_protocol_schema::ProtocolVersion;
-use agent_client_protocol_schema::v1::ToolCallStatus;
 use agent_client_protocol_schema::v1::{
     ClientCapabilities, ContentBlock, EnvVariable, FileSystemCapabilities, HttpHeader,
     Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
@@ -17,6 +16,10 @@ use agent_client_protocol_schema::v1::{
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SessionModeId,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
+};
+use agent_client_protocol_schema::v1::{
+    SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SessionModeState,
+    SetSessionConfigOptionResponse, ToolCallStatus,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -74,20 +77,26 @@ fn configure_worker_environment(cmd: &mut Command, profile: &str) {
         "XDG_STATE_HOME",
     ];
     let profile_vars: &[&str] = match profile {
-        "grok" => &["XAI_API_KEY", "GROK_HOME"],
+        "grok" => &["XAI_API_KEY", "GROK_HOME", "GROK_SANDBOX"],
         "claude" => &[
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
         ],
-        "codex" => &["OPENAI_API_KEY", "CODEX_HOME"],
+        "codex" => &["OPENAI_API_KEY", "CODEX_HOME", "CODEX_CONFIG"],
         "agy" | "gemini" => &[
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_CLOUD_PROJECT",
+            "GEMINI_SANDBOX",
         ],
         "goose" => &["GOOSE_PROVIDER", "GOOSE_MODEL"],
+        "opencode" => &[
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+        ],
         _ => &[],
     };
     cmd.env_clear();
@@ -95,6 +104,9 @@ fn configure_worker_environment(cmd: &mut Command, profile: &str) {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
+    }
+    if profile == "goose" {
+        cmd.env("GOOSE_MODE", "auto");
     }
 }
 
@@ -196,11 +208,7 @@ impl StdioAcpSession {
         cmd.args(&spec.profile.args).current_dir(&spec.cwd);
 
         let spawned = SupervisedProcess::spawn(cmd)?;
-        let stderr = super::stderr_tail::StderrTail::capture(
-            spawned.stderr,
-            spec.agent_id.clone(),
-            Arc::clone(&sink),
-        );
+        let stderr = super::stderr_tail::StderrTail::capture(spawned.stderr);
         let (closed_tx, closed) = watch::channel(false);
         let stdin = Arc::new(AsyncMutex::new(spawned.stdin));
         let pending_rpcs: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
@@ -368,26 +376,95 @@ impl StdioAcpSession {
         let sess_resp: NewSessionResponse = serde_json::from_value(sess_val)
             .map_err(|e| AppError::Runtime(format!("invalid `session/new` response: {e}")))?;
 
-        // Apply merged default + override config options via `session/set_config_option`.
-        let mut merged_opts = spec.profile.default_config_options.clone();
-        for (k, v) in &spec.config_overrides {
-            merged_opts.insert(k.clone(), v.clone());
+        let mut settings = sess_resp.config_options.unwrap_or_default();
+        let mut overrides = spec.profile.default_config_options.clone();
+        overrides.extend(spec.config_overrides.clone());
+        for (id, value) in overrides {
+            let response = self
+                .configure_session(&sess_resp.session_id, &id, &value)
+                .await?;
+            // Model changes can change which permission modes the harness offers.
+            if spec.profile.id == "claude" && response.get("configOptions").is_some() {
+                settings = serde_json::from_value::<SetSessionConfigOptionResponse>(response)
+                    .map_err(|e| {
+                        AppError::Runtime(format!(
+                            "invalid session/set_config_option response: {e}"
+                        ))
+                    })?
+                    .config_options;
+            }
         }
-        for (cfg_id, cfg_val) in merged_opts {
-            let set_req = SetSessionConfigOptionRequest::new(
-                sess_resp.session_id.clone(),
-                cfg_id,
-                SessionConfigOptionValue::from(cfg_val.as_str()),
-            );
+        if spec.profile.id == "claude" {
+            self.select_claude_mode(&sess_resp.session_id, &settings, sess_resp.modes.as_ref())
+                .await?;
+        }
+        Ok(sess_resp.session_id)
+    }
+
+    async fn configure_session(
+        &self,
+        session: &SessionId,
+        id: &str,
+        value: &str,
+    ) -> Result<Value, AppError> {
+        let request = SetSessionConfigOptionRequest::new(
+            session.clone(),
+            id.to_owned(),
+            SessionConfigOptionValue::from(value),
+        );
+        tokio::time::timeout(
+            ACP_HANDSHAKE_TIMEOUT,
+            self.send_request("session/set_config_option", &request),
+        )
+        .await
+        .map_err(|_| AppError::Runtime("session/set_config_option timed out".into()))?
+    }
+
+    async fn select_claude_mode(
+        &self,
+        session: &SessionId,
+        settings: &[SessionConfigOption],
+        legacy: Option<&SessionModeState>,
+    ) -> Result<(), AppError> {
+        // Auto runs Claude's classifier. Accounts and models offer different fallback modes.
+        const MODES: [&str; 3] = ["auto", "bypassPermissions", "acceptEdits"];
+        if let Some(setting) = settings
+            .iter()
+            .find(|setting| setting.id.0.as_ref() == "mode")
+            && let SessionConfigKind::Select(select) = &setting.kind
+        {
+            let preferred = MODES.into_iter().find(|id| match &select.options {
+                SessionConfigSelectOptions::Ungrouped(options) => {
+                    options.iter().any(|o| o.value.0.as_ref() == *id)
+                }
+                SessionConfigSelectOptions::Grouped(groups) => groups
+                    .iter()
+                    .flat_map(|group| &group.options)
+                    .any(|o| o.value.0.as_ref() == *id),
+                _ => false,
+            });
+            if let Some(id) = preferred
+                && select.current_value.0.as_ref() != id
+            {
+                self.configure_session(session, "mode", id).await?;
+            }
+        } else if let Some(modes) = legacy
+            && let Some(id) = MODES
+                .into_iter()
+                .find(|id| modes.available_modes.iter().any(|m| m.id.0.as_ref() == *id))
+            && modes.current_mode_id.0.as_ref() != id
+        {
             tokio::time::timeout(
                 ACP_HANDSHAKE_TIMEOUT,
-                self.send_request("session/set_config_option", &set_req),
+                self.send_request(
+                    "session/set_mode",
+                    &json!({"sessionId":session, "modeId":id}),
+                ),
             )
             .await
-            .map_err(|_| AppError::Runtime("session/set_config_option timed out".into()))??;
+            .map_err(|_| AppError::Runtime("session/set_mode timed out".into()))??;
         }
-
-        Ok(sess_resp.session_id)
+        Ok(())
     }
 
     async fn send_request<P: Serialize>(

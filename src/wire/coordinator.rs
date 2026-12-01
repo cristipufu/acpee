@@ -15,7 +15,7 @@ pub(crate) struct SpawnAgentRequestDto {
     name: String,
     /// ACP harness profile ID from `list_profiles` (e.g. `"agy"`, `"claude"`, `"codex"`, `"grok"`, `"gemini"`, `"opencode"`, `"goose"`).
     profile: String,
-    /// Permission and isolation preset: `"builder"` (code-writing in isolated worktree), `"reviewer"` (read-only worktree reviewer), `"advisor"` (read-only architecture/refactor auditor), or `"custom"`.
+    /// Worker assignment and workspace default. All roles use the same harness permissions.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "super::RolePresetDto")]
     role: RolePreset,

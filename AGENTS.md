@@ -7,7 +7,7 @@
   - `cargo test --locked`
   - `cargo build --release --locked` (keep uncompressed release binary under 10 MiB)
 - Strict Hexagonal Architecture (inward-only dependencies):
-  1. **`src/domain/`**: The independently compiled `acpee-domain` crate, a pure Rust domain core (strongly-typed IDs, redacted constant-time `WorkerToken`, validated `AgentStatus` / `TaskLifecycleStatus` state machines, `ByteBoundedRing`, lexical-path + `shlex` 3-tier permission gatekeeper). Zero async, zero I/O, zero wire crates.
+  1. **`src/domain/`**: The independently compiled `acpee-domain` crate, a pure Rust domain core (strongly-typed IDs, redacted constant-time `WorkerToken`, validated `AgentStatus` / `TaskLifecycleStatus` state machines, `ByteBoundedRing`, harness permission choices and worker questions). Zero async, zero I/O, zero wire crates.
   2. **`src/ports/`**: Trait boundaries (`AgentRuntime`, `WorkerSession`, `RuntimeEventSink`, `WorkspaceManager`, `StateRepository`, `ProfileCatalog`).
   3. **`src/app/`**: `OrchestratorService` composes workspace, turn, permission, and status services. `InterruptReactor` owns pending waiters. Never hold `Mutex` locks across `.await` points. Every pending waiter uses an RAII drop ticket (`PendingInterruptTicket`), and every `spawn_agents` call rolls back provisioned git worktrees on failure.
   4. **`src/infra/`**: Driven adapters (`StdioAcpRuntime` over `agent-client-protocol-schema`, `SupervisedProcess` with isolated POSIX process groups `setpgid` + `-pgid` reaping and bounded line framing, `GitWorkspaceManager` preserving dirty worktrees on merge conflict, `SqliteStateRepository` in WAL mode).

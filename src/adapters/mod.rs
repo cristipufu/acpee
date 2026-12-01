@@ -1,6 +1,6 @@
 pub mod cli;
 pub mod daemon_http;
-mod human_confirmation;
+mod daemon_log;
 pub mod mcp_coordinator;
 pub mod mcp_worker;
 pub mod stdio_shim;

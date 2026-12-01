@@ -3,16 +3,16 @@ use crate::ids::{AgentId, GroupId};
 use crate::ring_buffer::ByteSized;
 use std::path::PathBuf;
 
-/// Role preset governing default permission boundaries and default workspace isolation for a spawned ACP worker.
+/// Role preset governing the assignment and default workspace for a spawned ACP worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolePreset {
-    /// Code-writing worker. Defaults to `git_worktree` isolation; auto-allows file reads/edits inside its worktree and escalates shell commands to the coordinator and outside-worktree paths to a human.
+    /// Code-writing worker with an isolated worktree by default.
     Builder,
-    /// Separate harness attached to its builder’s working directory. Rejects reported writes and shell execution.
+    /// Fresh harness reviewing files in the selected workspace.
     Reviewer,
-    /// Read-only architecture/refactor/security advisor. Defaults to `shared` workspace; Tier-1 policy strictly blocks any workspace mutations so multiple advisors can run concurrently with zero disk overhead.
+    /// Advisor working in the shared repository by default.
     Advisor,
-    /// Custom worker where non-trivial permission requests are escalated to the Coordinator.
+    /// Worker assigned a coordinator-defined task.
     Custom,
 }
 
@@ -171,7 +171,6 @@ pub enum TranscriptKind {
     Thought,
     ToolCall,
     SystemNotice,
-    Stderr,
 }
 
 impl ByteSized for TranscriptEntry {

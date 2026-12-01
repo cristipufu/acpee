@@ -3,6 +3,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("another daemon owns the state directory")]
+    DaemonAlreadyRunning,
+
     #[error(transparent)]
     Domain(#[from] DomainError),
 
