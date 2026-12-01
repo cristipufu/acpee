@@ -149,7 +149,6 @@ impl Teardown {
             Some(db) => db.list_agents()?,
             None => vec![],
         };
-        self.inventory.trash_pending(!dry);
         let mut report = Report::default();
         let mut plan = self.collect_workspaces(&agents, &mut report).await;
         if !dry {
@@ -209,7 +208,7 @@ impl Teardown {
                 .filter(|a| a.unmerged_commits.unwrap_or(0) > 0)
                 .count(),
         };
-        report.draining = self.inventory.trash_pending(false);
+        report.draining = self.inventory.trash_pending(!dry);
         Ok(report)
     }
 

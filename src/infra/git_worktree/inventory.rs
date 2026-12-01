@@ -457,13 +457,16 @@ impl GitWorkspaceManager {
         }
         let target = Self::target(workspace)?;
         let view = self.inspect_target(&target).await?;
-        self.remove_target(
-            &target,
-            &view,
-            BranchCleanup::Discard,
-            &mut Removal::default(),
-        )
-        .await
+        let removal = self
+            .remove_target(
+                &target,
+                &view,
+                BranchCleanup::Discard,
+                &mut Removal::default(),
+            )
+            .await;
+        self.trash_pending(true);
+        removal
     }
 
     pub(super) async fn rollback_incomplete(&self, id: &AgentId) -> Result<(), AppError> {
@@ -590,7 +593,7 @@ impl WorkspaceInventory for GitWorkspaceManager {
             .await
             .map_err(|error| invalid(format!("workspace backup failed: {error}")))?;
         let owned_path = self.base_dir.join(bucket(target.mode)).join(&target.id);
-        let relocated = if view.exists && !view.unfinished && !view.locked {
+        if view.exists && !view.unfinished {
             // A worktree-local fsmonitor may keep directory handles open.
             let _ = self
                 .git_with(
@@ -600,6 +603,8 @@ impl WorkspaceInventory for GitWorkspaceManager {
                     GitOptions::limited(Duration::from_secs(1)),
                 )
                 .await;
+        }
+        let relocated = if view.exists && !view.unfinished && !view.locked {
             self.trash
                 .as_ref()
                 .and_then(|trash| trash.relocate(&target.id, &owned_path).ok())
@@ -676,9 +681,6 @@ impl WorkspaceInventory for GitWorkspaceManager {
                 }
             }
             _ => {}
-        }
-        if relocated.is_some() {
-            self.trash_pending(true);
         }
         self.forget_owner(&target.id)
     }

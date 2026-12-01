@@ -406,11 +406,11 @@ impl WorkspaceService {
                 "merge requires a git_worktree workspace".into(),
             ));
         }
-        if cleanup && strategy == MergeStrategy::Discard {
-            self.workspaces.preserve_before_stop(&workspace).await?;
-        }
         if cleanup {
             let attached = self.registry.attached_sessions(agent_id)?;
+            if strategy == MergeStrategy::Discard {
+                self.workspaces.preserve_before_stop(&workspace).await?;
+            }
             for id in attached {
                 self.registry.close_idle(&id).await?;
             }
