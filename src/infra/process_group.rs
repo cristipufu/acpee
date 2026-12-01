@@ -70,17 +70,36 @@ fn signal_process_group(group_id: u32, signal: rustix::process::Signal) -> Resul
 const WINDOWS_HEADLESS_GROUP_FLAGS: u32 = 0x0800_0000 | 0x0000_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
 #[cfg(unix)]
-fn create_group_leader() -> Result<Child, AppError> {
-    // The daemon holds the only write end of this pipe. EOF on daemon death
-    // terminates even grandchildren of a harness that already exited.
-    Ok(Command::new("/bin/sh")
+async fn create_group_leader() -> Result<Child, AppError> {
+    use tokio::io::AsyncReadExt;
+
+    // The daemon owns the only write end of stdin. EOF makes the leader terminate
+    // the group even if the daemon crashes after the harness exits.
+    let mut leader = Command::new("/bin/sh")
         .env_clear()
-        .args(["-c", "trap '' TERM; read unused; kill -KILL 0"])
+        .args(["-c", "trap '' TERM; printf R; read unused; kill -KILL 0"])
         .process_group(0)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()?)
+        .kill_on_drop(true)
+        .spawn()?;
+
+    // A worker can finish immediately. Keep its leader alive through the TERM
+    // grace period by waiting for the shell to install its trap before spawning it.
+    let mut stdout = leader
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Runtime("missing group leader readiness pipe".into()))?;
+    let ready = tokio::time::timeout(Duration::from_secs(5), stdout.read_u8())
+        .await
+        .map_err(|_| AppError::Runtime("worker group leader startup timed out".into()))??;
+    if ready != b'R' {
+        return Err(AppError::Runtime(
+            "invalid worker group leader readiness signal".into(),
+        ));
+    }
+    Ok(leader)
 }
 
 #[cfg(windows)]
@@ -116,14 +135,14 @@ pub struct SpawnedPipes {
 }
 
 impl SupervisedProcess {
-    pub fn spawn(mut cmd: Command) -> Result<SpawnedPipes, AppError> {
+    pub async fn spawn(mut cmd: Command) -> Result<SpawnedPipes, AppError> {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
         #[cfg(unix)]
-        let leader = create_group_leader()?;
+        let leader = create_group_leader().await?;
         #[cfg(unix)]
         let pid = leader
             .id()
@@ -304,7 +323,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 60 & echo $!; wait"]);
 
-        let mut spawned = SupervisedProcess::spawn(cmd)?;
+        let mut spawned = SupervisedProcess::spawn(cmd).await?;
         let line = read_bounded_line(&mut spawned.stdout, 1024)
             .await?
             .ok_or_else(|| AppError::Runtime("missing grandchild pid output".into()))?;
@@ -343,7 +362,7 @@ mod tests {
             "$p = Start-Process -PassThru -WindowStyle Hidden powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60'; [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
         ]);
 
-        let mut spawned = SupervisedProcess::spawn(cmd)?;
+        let mut spawned = SupervisedProcess::spawn(cmd).await?;
         let line = read_bounded_line(&mut spawned.stdout, 1024)
             .await?
             .ok_or_else(|| AppError::Runtime("missing grandchild pid output".into()))?;

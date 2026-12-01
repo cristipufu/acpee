@@ -207,7 +207,7 @@ impl StdioAcpSession {
         configure_worker_environment(&mut cmd, &spec.profile.id);
         cmd.args(&spec.profile.args).current_dir(&spec.cwd);
 
-        let spawned = SupervisedProcess::spawn(cmd)?;
+        let spawned = SupervisedProcess::spawn(cmd).await?;
         let stderr = super::stderr_tail::StderrTail::capture(spawned.stderr);
         let (closed_tx, closed) = watch::channel(false);
         let stdin = Arc::new(AsyncMutex::new(spawned.stdin));
