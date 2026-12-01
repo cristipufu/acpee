@@ -108,11 +108,15 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 
 ## CLI Usage
 
-Install with Homebrew or download a [standalone release](https://github.com/cristipufu/acpee/releases/latest). Install the coding harnesses you want to use separately.
+Install with Homebrew to get acpee and the Codex and Claude ACP adapters together. Install and sign in to the coding CLIs you want to use. Each new worker uses the CLI on the daemon’s `PATH`, so you can update Codex or Claude Code independently.
 
 ```sh
 brew install cristipufu/tap/acpee
 ```
+
+If a launcher shadows the CLI you want, set `CODEX_PATH` or `CLAUDE_CODE_EXECUTABLE` to an absolute executable path in the environment that starts the daemon. `acpee profiles` shows the CLI selected for each bundled adapter.
+
+**Standalone installs.** Download the [release binary](https://github.com/cristipufu/acpee/releases/latest) for your platform. For Codex workers, use `npm install -g @agentclientprotocol/codex-acp`. For Claude workers, use `npm install -g @agentclientprotocol/claude-agent-acp`. The other profiles use their coding CLI directly. Run `acpee profiles` to see which executable is missing and how to fix it.
 
 ```sh
 # Build optimized single-binary executable

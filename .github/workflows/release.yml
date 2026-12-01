@@ -43,6 +43,12 @@ jobs:
           mkdir dist
       - if: runner.os != 'Windows'
         run: tar -czf "dist/acpee-$GITHUB_REF_NAME-$TARGET.tar.gz" -C target/release acpee -C "$GITHUB_WORKSPACE" LICENSE
+      - if: runner.os != 'Windows'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - if: runner.os != 'Windows'
+        run: scripts/package-homebrew.sh "$GITHUB_REF_NAME" "$TARGET"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path target/release/acpee.exe, LICENSE -DestinationPath "dist/acpee-$env:GITHUB_REF_NAME-$env:TARGET.zip"
@@ -78,6 +84,8 @@ jobs:
           ```sh
           brew install cristipufu/tap/acpee
           ```
+
+          Homebrew includes the Codex and Claude ACP bridges. They launch the CLIs installed on your machine.
 
           Standalone binaries for macOS, Linux, and Windows are attached below. Download the archive for your architecture and verify it against `SHA256SUMS`. Run `acpee profiles` to see which harnesses are available, or attach `acpee stdio` to your coordinator.
           NOTES

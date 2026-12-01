@@ -5,8 +5,8 @@ mod settings;
 use crate::domain::agent::{ModelSelection, TranscriptEntry, TranscriptKind};
 use crate::domain::ids::AgentId;
 use crate::domain::interrupt::{PermissionChoice, PermissionChoiceKind};
+use crate::infra::harness_executable::HarnessExecutable;
 use crate::infra::process_group::{SupervisedProcess, read_bounded_line};
-use crate::infra::profile_catalog::resolve_executable;
 use crate::ports::error::AppError;
 use crate::ports::profiles::HarnessProfile;
 use crate::ports::runtime::{
@@ -239,10 +239,12 @@ impl StdioAcpSession {
         agent_id: AgentId,
         sink: Option<Arc<dyn RuntimeEventSink>>,
     ) -> Result<Self, AppError> {
-        let program = resolve_executable(&profile.command)
-            .unwrap_or_else(|| std::path::PathBuf::from(&profile.command));
-        let mut cmd = Command::new(program);
+        let executable = HarnessExecutable::resolve(&profile.command).map_err(AppError::Runtime)?;
+        let mut cmd = Command::new(executable.program);
         configure_worker_environment(&mut cmd, &profile.id);
+        if let Some((variable, cli)) = executable.cli_environment {
+            cmd.env(variable, cli);
+        }
         cmd.args(&profile.args).current_dir(cwd);
 
         let spawned = SupervisedProcess::spawn(cmd).await?;

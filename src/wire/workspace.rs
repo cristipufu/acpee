@@ -56,6 +56,10 @@ pub(crate) struct ProfileHealthDto {
     profile: HarnessProfile,
     available: bool,
     resolved_binary: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_cli: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable_reason: Option<String>,
     #[serde_as(as = "Option<JsonModel>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<ProfileOptions>,

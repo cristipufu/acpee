@@ -255,7 +255,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "list_profiles",
         title = "List ACP Agent Profiles",
-        description = "List installed ACP harnesses and availability. Pass profile to query its model and reasoning-effort choices, and optionally model to see that model’s effort choices. Use the returned choice values in spawn_agents.",
+        description = "List ACP harnesses and availability. An unavailable profile includes the missing executable and setup instructions in unavailable_reason. Pass profile to query its model and reasoning-effort choices, and optionally model to see that model’s effort choices. Use the returned choice values in spawn_agents.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

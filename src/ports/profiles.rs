@@ -21,6 +21,8 @@ pub struct ProfileHealth {
     pub profile: HarnessProfile,
     pub available: bool,
     pub resolved_binary: Option<PathBuf>,
+    pub resolved_cli: Option<PathBuf>,
+    pub unavailable_reason: Option<String>,
     pub options: Option<ProfileOptions>,
 }
 
