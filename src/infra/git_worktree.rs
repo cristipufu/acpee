@@ -1,5 +1,6 @@
 mod backup;
 pub(crate) mod inventory;
+mod registration;
 mod seed;
 pub(crate) mod trash;
 use crate::domain::agent::WorkspaceMode;
@@ -129,7 +130,7 @@ impl GitWorkspaceManager {
             || operation.starts_with(&["worktree", "remove"])
             || matches!(
                 operation.first(),
-                Some(&"clone" | &"merge" | &"cherry-pick")
+                Some(&"clone" | &"merge" | &"cherry-pick" | &"reset" | &"hook")
             );
         let timeout = if slow {
             self.slow_timeout
@@ -338,27 +339,12 @@ impl WorkspaceManager for GitWorkspaceManager {
                 let wt_dir = wt_parent.join(agent_id.as_str());
                 let branch = format!("acpee/{}", agent_id.as_str());
 
-                let wt_str = wt_dir.to_str().ok_or_else(|| {
-                    AppError::Workspace("non-UTF8 worktree path is unsupported".into())
-                })?;
-
                 let base = self
                     .run_git(&canonical_root, &["rev-parse", "--verify", "HEAD^{commit}"])
                     .await?;
                 let base = base.trim();
-                self.reserve_owner(agent_id, mode, &canonical_root, Some(base))
+                self.add_worktree(&canonical_root, &wt_dir, agent_id, &branch, base, cancel)
                     .await?;
-                if let Err(error) = self
-                    .git_until(
-                        &canonical_root,
-                        &["worktree", "add", "-b", &branch, wt_str, base],
-                        cancel,
-                    )
-                    .await
-                {
-                    return Err(self.creation_error(agent_id, error).await);
-                }
-
                 let canonical_wt = tokio::fs::canonicalize(&wt_dir)
                     .await
                     .map(|p| strip_windows_verbatim_prefix(&p))

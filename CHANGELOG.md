@@ -14,6 +14,8 @@ acpee moves owned workspaces into private trash and unregisters them before retu
 
 List ignored build artifacts in `.worktreeinclude`, or supply `copy_ignored` per agent. New owned worktrees reuse matching files via copy-on-write where supported, preserving modification times and modes. Spawn results report how much was seeded. Filesystems without cloning start cold unless the daemon has `ACPEE_SEED_ALLOW_FULL_COPY=1`.
 
+When multiple coordinators share a repository, acpee serializes Git’s short worktree registration step. Builders continue to check out files concurrently. This avoids Git reading another builder’s unfinished registration under load.
+
 ### Clean up merged builder branches
 
 Teardown deletes an owned branch when all its commits are already in its creation base or the repository’s current HEAD, including fast-forward and merge-commit integrations. Branches with unique commits are retained and listed in `kept_branches`.

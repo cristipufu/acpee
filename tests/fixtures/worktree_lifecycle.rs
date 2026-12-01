@@ -356,3 +356,32 @@ pub(super) async fn seed_on_volume(f: Fixture, require_clone: bool) -> Result<()
     daemon.wait().await?;
     Ok(())
 }
+
+pub(super) async fn concurrent_coordinators() -> Result<()> {
+    let a = Fixture::new()?;
+    let b = Fixture::new()?;
+    let repo = a.root.path().join("repo");
+    init_repo(&repo).await?;
+    let (mut da, mut db) = tokio::try_join!(a.daemon(), b.daemon())?;
+    let (mut ca, mut cb) = (a.coordinator()?, b.coordinator()?);
+    let batch = || {
+        (0..3)
+            .map(|id| agent(&format!("builder-{id}"), &repo))
+            .collect()
+    };
+    let (left, right) = tokio::try_join!(spawn(&mut ca, batch()), spawn(&mut cb, batch()))?;
+    for worker in left.iter().chain(&right) {
+        ensure!(cwd(worker)?.join("tracked").is_file(), "{worker}");
+    }
+    ensure!(!repo.join(".git/acpee-worktree-registration.lock").exists());
+    let (left, right) = tokio::try_join!(teardown(&a, false, 0), teardown(&b, false, 0))?;
+    ensure!(left["totals"]["agents"] == 3 && right["totals"]["agents"] == 3);
+    tokio::try_join!(da.wait(), db.wait())?;
+    ensure!(
+        git(&repo, &["branch", "--list", "acpee/*"])
+            .await?
+            .trim()
+            .is_empty()
+    );
+    Ok(())
+}

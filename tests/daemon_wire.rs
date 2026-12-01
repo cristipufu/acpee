@@ -590,6 +590,9 @@ async fn main() -> Result<()> {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
         _ => {
+            lifecycle::concurrent_coordinators()
+                .await
+                .context("concurrent coordinators")?;
             lifecycle::backups().await.context("lifecycle::backups")?;
             lifecycle::branches_and_trash()
                 .await

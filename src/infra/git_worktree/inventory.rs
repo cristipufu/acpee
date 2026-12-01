@@ -379,6 +379,12 @@ impl GitWorkspaceManager {
                 if target.mode == WorkspaceMode::GitWorktree
                     && self.lock_reason(&target).await?.as_deref() == Some("initializing")
                 {
+                    let _registration = self
+                        .registration_lease(
+                            &target.repo,
+                            &tokio_util::sync::CancellationToken::new(),
+                        )
+                        .await?;
                     let view = self.inspect(&target, true).await?;
                     self.remove_target(
                         &target,
@@ -592,6 +598,14 @@ impl WorkspaceInventory for GitWorkspaceManager {
             .backup_changes(target, view)
             .await
             .map_err(|error| invalid(format!("workspace backup failed: {error}")))?;
+        let _registration = if target.mode == WorkspaceMode::GitWorktree && !view.unfinished {
+            Some(
+                self.registration_lease(&target.repo, &tokio_util::sync::CancellationToken::new())
+                    .await?,
+            )
+        } else {
+            None
+        };
         let owned_path = self.base_dir.join(bucket(target.mode)).join(&target.id);
         if view.exists && !view.unfinished {
             // A worktree-local fsmonitor may keep directory handles open.
