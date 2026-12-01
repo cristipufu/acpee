@@ -44,6 +44,47 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit & E2E Tests
         run: cargo test --locked
+      - name: Exercise copy-on-write on Btrfs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v mkfs.btrfs >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y btrfs-progs; fi
+          image=$(mktemp "$RUNNER_TEMP/acpee-volume.XXXXXX")
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/acpee-btrfs.XXXXXX")
+          truncate -s 512M "$image"
+          mkfs.btrfs -q "$image"
+          sudo mount -o loop "$image" "$mountpoint"
+          trap 'sudo umount "$mountpoint" && rm -f "$image" && rmdir "$mountpoint"' EXIT
+          sudo chown "$(id -u):$(id -g)" "$mountpoint"
+          cargo test --locked --test daemon_wire -- --acpee-test-clone-volume "$mountpoint"
+      - name: Exercise block cloning on ReFS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $image = Join-Path $env:RUNNER_TEMP "acpee-$([guid]::NewGuid()).vhdx"
+          $script = New-TemporaryFile
+          try {
+            @(
+              "create vdisk file=`"$image`" maximum=4096 type=expandable"
+              "select vdisk file=`"$image`""
+              "attach vdisk"
+            ) | Set-Content -Encoding ascii $script
+            diskpart /s $script
+            if ($LASTEXITCODE) { throw "Creating the disposable VHDX failed" }
+            $disk = Get-DiskImage -ImagePath $image | Get-Disk
+            Initialize-Disk -InputObject $disk -PartitionStyle GPT
+            $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            Format-Volume -Partition $partition -FileSystem ReFS -AllocationUnitSize 4096 -Confirm:$false
+            cargo test --locked --test daemon_wire -- --acpee-test-clone-volume "$($partition.DriveLetter):\"
+            if ($LASTEXITCODE) { throw "ReFS clone test failed" }
+          } finally {
+            if (Test-Path $image) {
+              Dismount-DiskImage -ImagePath $image -ErrorAction Continue
+              Remove-Item -LiteralPath $image
+            }
+            Remove-Item -LiteralPath $script
+          }
       - name: Release Build
         run: cargo build --release --locked
       - name: Check release binary size

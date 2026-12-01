@@ -325,7 +325,8 @@ impl SeedBatch {
             self.dest.symlink_contents(target, path)?;
             #[cfg(windows)]
             {
-                use cap_std::fs::FileTypeExt;
+                use cap_std::fs::MetadataExt;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
                 // Keep the confined parent directory handle open while the Windows
                 // symlink API uses its absolute name. Preserve absolute link targets too.
                 let parent = self
@@ -340,7 +341,7 @@ impl SeedBatch {
                     .file_name()
                     .ok_or_else(|| io::Error::other("missing link name"))?;
                 let dest = winx::file::get_file_path(&parent)?.join(name);
-                if meta.file_type().is_symlink_dir() {
+                if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     std::os::windows::fs::symlink_dir(target, dest)?;
                 } else {
                     std::os::windows::fs::symlink_file(target, dest)?;

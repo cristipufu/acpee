@@ -249,7 +249,10 @@ pub(super) async fn branches_and_trash() -> Result<()> {
 }
 
 pub(super) async fn seeding() -> Result<()> {
-    let f = Fixture::new()?;
+    seed_on_volume(Fixture::new()?, false).await
+}
+
+pub(super) async fn seed_on_volume(f: Fixture, require_clone: bool) -> Result<()> {
     let repo = f.root.path().join("repo");
     init_repo(&repo).await?;
     fs::write(repo.join(".gitignore"), "target/\nother.cache\n")?;
@@ -260,7 +263,8 @@ pub(super) async fn seeding() -> Result<()> {
     fs::write(cache.join("exclude").join("miss"), "excluded")?;
     fs::write(repo.join("other.cache"), "other")?;
     fs::write(repo.join("tracked"), "must not replace checked-out data")?;
-    fs::write(cache.join("artifact"), "warm cache")?;
+    let contents = "warm cache".repeat(26_215);
+    fs::write(cache.join("artifact"), &contents)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -276,6 +280,10 @@ pub(super) async fn seeding() -> Result<()> {
     init_repo(&nested).await?;
     // Exercise the default on the runner's actual volume (e.g. APFS vs. NTFS).
     let probe = reflink_copy::reflink(cache.join("artifact"), f.root.path().join("probe")).is_ok();
+    ensure!(
+        !require_clone || probe,
+        "CI fixture volume must support file cloning"
+    );
     let mut first = f.daemon().await?;
     let mut client = f.coordinator()?;
     let mut req = agent("default", &repo);
@@ -312,7 +320,7 @@ pub(super) async fn seeding() -> Result<()> {
         "{seeded:?}"
     );
     ensure!(
-        fs::read_to_string(&artifact)? == "warm cache"
+        fs::read_to_string(&artifact)? == contents
             && fs::metadata(&artifact)?.modified()? == stamp
             && fs::read_to_string(path.join("tracked"))? == "initial\n"
     );
@@ -335,7 +343,7 @@ pub(super) async fn seeding() -> Result<()> {
         );
     }
     fs::write(&artifact, "private builder change")?;
-    ensure!(fs::read_to_string(cache.join("artifact"))? == "warm cache");
+    ensure!(fs::read_to_string(cache.join("artifact"))? == contents);
     fs::remove_file(repo.join(".worktreeinclude"))?;
     fs::create_dir(repo.join(".worktreeinclude"))?;
     let bad = spawn(&mut c, vec![agent("cold", &repo)]).await?;

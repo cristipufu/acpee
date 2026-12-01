@@ -29,7 +29,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let root = tempfile::tempdir()?;
+        Self::at(tempfile::tempdir()?)
+    }
+
+    fn at(root: tempfile::TempDir) -> Result<Self> {
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin)?;
         std::fs::copy(
@@ -570,6 +573,13 @@ async fn daemon_wire() -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if args
+        .get(1)
+        .is_some_and(|a| a == "--acpee-test-clone-volume")
+    {
+        let root = tempfile::tempdir_in(args.get(2).context("fixture volume path")?)?;
+        return lifecycle::seed_on_volume(Fixture::at(root)?, true).await;
+    }
     if args.get(1).is_some_and(|a| a == "--acpee-test-filter") {
         return creation::filter_helper(args[2].to_str().context("phase")?, Path::new(&args[3]));
     }
