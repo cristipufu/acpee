@@ -1,0 +1,30 @@
+# acpee
+
+> Stateless **Model Context Protocol (MCP)** server and background **Rust daemon** for orchestrating coding agents (**Claude Code**, **OpenAI Codex**, **Google Antigravity (`agy`)**, **Gemini CLI**, **Grok**, **OpenCode**, **Goose**) over the **Agent Client Protocol (ACP)** — featuring fan-out git worktree builders, code review loops, bidirectional sub-agent Q&A, and 3-tier sandbox permission approvals.
+
+## Documentation
+
+- [Architecture & Protocol Design](docs/architecture.md): Stateless MCP `2026-07-28` HTTP + `stdio` shim, ACP process supervision, loopback `mcpServers` injection, 3-tier `session/request_permission` gatekeeper, and workflow patterns.
+- [Contributor & Agent Guide](AGENTS.md): Build, lint, test, and module boundary conventions.
+
+## Core Capabilities
+
+- **Cross-Harness ACP Orchestration**: Spawn and steer `agy acp`, `claude-agent-acp`, `codex-acp`, `grok --no-auto-update agent stdio`, `opencode acp`, `gemini --acp`, and `goose acp` behind a unified profile registry.
+- **Stateless MCP 2.0 + Auto-Spawning Daemon**: Exposes stateless Streamable HTTP (`/mcp/coordinator` & `/mcp/worker`) backed by a persistent local Rust + SQLite (WAL) daemon that survives MCP host restarts, plus `acpee stdio` for `stdio`-only MCP hosts.
+- **Native Async Tasks & Multiplexing**: Supports `io.modelcontextprotocol/tasks` (`SEP-2663`), Multi Round-Trip Requests (`SEP-2322`), and `await_events` fan-out multiplexing across parallel worker groups.
+- **Bidirectional Loopback MCP (`ask_coordinator`)**: Automatically injects a scoped `/mcp/worker` MCP endpoint into every `session/new` call so sub-agents can ask the Coordinator questions mid-turn or return schema-validated `submit_structured_output` JSON.
+- **3-Tier Sandbox & Permission Gatekeeper**: Follows the `acpx` headless capability model (`readTextFile: false`, `writeTextFile: false`, `terminal: false` by default) so harnesses use their native tools while acpee mediates `session/request_permission` through:
+  1. **Tier 1 — Fast-Path Role Policy** (`builder`, `reviewer`, `advisor`, `custom`)
+  2. **Tier 2 — Coordinator-in-the-Loop** (Coordinator LLM approves/rejects on the user's behalf via `resolve_interrupt`)
+  3. **Tier 3 — Human Escalation** (MCP Elicitation to the host UI for high-blast-radius actions)
+
+## Coordinator MCP Tools
+
+1. `list_profiles`: Discover configured ACP agent harnesses, models, and health.
+2. `spawn_agents`: Batch-spawn builders, reviewers, or advisors. A new workspace takes an absolute `repo_root`. To review, pass `worktree_of` with the builder ID.
+3. `dispatch_prompts`: Send instructions to one or many agents synchronously or asynchronously.
+4. `await_events`: Block until any watched agent finishes, fails, asks a question, or requests sandbox permission.
+5. `resolve_interrupt`: Approve/reject an ACP `session/request_permission` or answer a sub-agent's `ask_coordinator` question (or escalate to human UI).
+6. `steer_or_cancel`: Cancel turns (`session/cancel`), switch modes/models (`session/set_config_option`), or terminate agents.
+7. `inspect_agent`: Fetch current activity, changed filenames, active plans, or transcript tails on demand.
+8. `merge_worktree`: Cherry-pick, merge, or discard a verified builder's git worktree.

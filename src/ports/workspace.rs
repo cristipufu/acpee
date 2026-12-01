@@ -1,0 +1,54 @@
+use crate::domain::agent::WorkspaceMode;
+use crate::domain::ids::AgentId;
+use crate::ports::error::AppError;
+use async_trait::async_trait;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct ProvisionedWorkspace {
+    pub mode: WorkspaceMode,
+    pub repo_root: PathBuf,
+    pub cwd: PathBuf,
+    pub worktree_branch: Option<String>,
+}
+
+/// Strategy used by `merge_worktree` to integrate or discard a `git_worktree` builder's changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeStrategy {
+    /// Auto-snapshots any uncommitted worktree edits onto `acpee/<agent_id>` and merges into `repo_root`'s current branch with `git merge --no-ff`. Aborts cleanly and preserves the worktree if conflicts occur.
+    MergeNoFf,
+    /// Auto-snapshots uncommitted worktree edits and cherry-picks the commit onto `repo_root`'s current branch. Aborts cleanly on conflict.
+    CherryPick,
+    /// Drops the builder's unmerged changes without touching `repo_root` (removes the worktree and temporary branch when `cleanup: true`).
+    Discard,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceMergeOutcome {
+    pub strategy: MergeStrategy,
+    pub committed_worktree_changes: bool,
+    pub summary: String,
+    pub cleaned_up: bool,
+}
+
+#[async_trait]
+pub trait WorkspaceManager: Send + Sync {
+    async fn provision(
+        &self,
+        repo_root: &Path,
+        agent_id: &AgentId,
+        mode: WorkspaceMode,
+    ) -> Result<ProvisionedWorkspace, AppError>;
+
+    /// Returns no listing after the workspace has been cleaned up.
+    async fn changed_files(&self, workspace_cwd: &Path) -> Result<Option<Vec<String>>, AppError>;
+
+    async fn merge_or_discard(
+        &self,
+        workspace: &ProvisionedWorkspace,
+        strategy: MergeStrategy,
+        cleanup: bool,
+    ) -> Result<WorkspaceMergeOutcome, AppError>;
+
+    async fn cleanup(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError>;
+}

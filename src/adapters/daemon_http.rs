@@ -1,0 +1,296 @@
+use crate::adapters::mcp_coordinator::CoordinatorMcpServer;
+use crate::adapters::mcp_worker::WorkerMcpServer;
+use crate::app::orchestrator::{OrchestratorConfig, OrchestratorService};
+use crate::domain::ids::CoordinatorToken;
+use crate::infra::acp_runtime::StdioAcpRuntime;
+use crate::infra::git_worktree::GitWorkspaceManager;
+use crate::infra::profile_catalog::StaticProfileCatalog;
+use crate::infra::sqlite_repo::SqliteStateRepository;
+use crate::ports::error::AppError;
+use crate::ports::repository::StateRepository;
+use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use http::StatusCode;
+use rmcp::task_manager::TaskManager;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonDiscoveryInfo {
+    pub pid: u32,
+    pub bind: SocketAddr,
+    pub base_url: String,
+    #[serde(with = "discovery_token")]
+    pub coordinator_token: CoordinatorToken,
+}
+
+#[must_use]
+pub fn daemon_info_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("daemon.json")
+}
+
+#[derive(Clone)]
+struct DaemonHttpState {
+    orchestrator: Arc<OrchestratorService>,
+    bind: SocketAddr,
+}
+
+pub fn build_http_router(
+    orchestrator: Arc<OrchestratorService>,
+    task_manager: TaskManager,
+    bind: SocketAddr,
+    cancel_token: CancellationToken,
+    token: CoordinatorToken,
+) -> Router {
+    let coordinator = CoordinatorMcpServer::new(Arc::clone(&orchestrator), task_manager);
+    let coord_cfg = StreamableHttpServerConfig::default()
+        .with_json_response(true)
+        .with_cancellation_token(cancel_token.child_token());
+    let coord_service = StreamableHttpService::new(
+        move || Ok(coordinator.clone()),
+        Arc::new(LocalSessionManager::default()),
+        coord_cfg,
+    );
+
+    let worker_orch = Arc::clone(&orchestrator);
+    let worker_cfg = StreamableHttpServerConfig::default()
+        .with_json_response(true)
+        .with_cancellation_token(cancel_token.child_token());
+    let worker_service = StreamableHttpService::new(
+        move || Ok(WorkerMcpServer::new(Arc::clone(&worker_orch))),
+        Arc::new(LocalSessionManager::default()),
+        worker_cfg,
+    );
+
+    let shared = DaemonHttpState { orchestrator, bind };
+
+    Router::new()
+        .route("/v1/status", get(status_handler))
+        .nest_service("/mcp/coordinator", coord_service)
+        .route_layer(middleware::from_fn_with_state(
+            token,
+            authenticate_coordinator,
+        ))
+        .route("/health", get(health_handler))
+        .nest_service("/mcp/worker", worker_service)
+        .with_state(shared)
+}
+
+async fn authenticate_coordinator(
+    State(token): State<CoordinatorToken>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let candidate = request
+        .headers()
+        .get(http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, value)| value);
+    if candidate.is_some_and(|value| token.verify(value)) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn health_handler(State(state): State<DaemonHttpState>) -> Json<Value> {
+    Json(json!({
+        "service": "acpee",
+        "status": "ok",
+        "pid": std::process::id(),
+        "bind": state.bind,
+        "mcp_spec": "2026-07-28",
+    }))
+}
+
+#[serde_with::serde_as]
+#[derive(Serialize)]
+#[serde(transparent)]
+struct StatusResponse(
+    #[serde_as(as = "crate::wire::JsonModel")] crate::app::views::AwaitEventsSnapshot,
+);
+
+async fn status_handler(
+    State(state): State<DaemonHttpState>,
+) -> Result<Json<StatusResponse>, StatusCode> {
+    state
+        .orchestrator
+        .status
+        .snapshot(None, None)
+        .map(|snapshot| Json(StatusResponse(snapshot)))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppError> {
+    if !bind.ip().is_loopback() {
+        return Err(AppError::Runtime(format!(
+            "refusing to bind acpee daemon to non-loopback address `{bind}`"
+        )));
+    }
+    create_state_directory(state_dir)?;
+
+    let _lease = acquire_daemon_lock(state_dir)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let actual_addr = listener.local_addr()?;
+    let base_url = format!("http://{actual_addr}");
+
+    let db_path = state_dir.join("acpee.db");
+    let repo = Arc::new(SqliteStateRepository::open(&db_path)?);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    for (agent, process) in repo.owned_processes()? {
+        crate::infra::process_group::reap_after_crash(&process).await?;
+        repo.forget_process(&agent)?;
+    }
+    let reconciled = repo.reconcile_after_crash(now_ms)?;
+    if reconciled > 0 {
+        tracing::info!(reconciled, "reconciled stale agent sessions from prior run");
+    }
+
+    let acpee_exe = std::env::current_exe()?;
+
+    let orchestrator = OrchestratorService::new(
+        OrchestratorConfig {
+            daemon_base_url: base_url.clone(),
+            acpee_executable: acpee_exe,
+        },
+        Arc::new(StdioAcpRuntime),
+        Arc::new(GitWorkspaceManager::new(state_dir.to_path_buf())),
+        repo.clone(),
+        Arc::new(StaticProfileCatalog::with_builtins()),
+    );
+    let task_manager = TaskManager::new();
+    let cancel_token = CancellationToken::new();
+
+    let coordinator_token = CoordinatorToken::generate();
+    write_daemon_discovery_atomic(
+        state_dir,
+        &DaemonDiscoveryInfo {
+            pid: std::process::id(),
+            bind: actual_addr,
+            base_url,
+            coordinator_token: coordinator_token.clone(),
+        },
+    )?;
+
+    let router = build_http_router(
+        Arc::clone(&orchestrator),
+        task_manager.clone(),
+        actual_addr,
+        cancel_token.clone(),
+        coordinator_token,
+    );
+
+    tracing::info!(%actual_addr, "acpee daemon ready");
+    let maintenance = tokio::spawn(async move {
+        const RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let cutoff = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(RETENTION);
+            if let Err(error) = repo.prune_terminal_tasks_before(cutoff.as_millis() as i64) {
+                tracing::error!(%error, "task retention failed");
+            }
+        }
+    });
+    let shutdown_token = cancel_token.clone();
+    let serve_res = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_token.cancel();
+        })
+        .await;
+
+    // Deterministic teardown: cancel HTTP streams, abort task_manager, reap all ACP process groups, remove discovery file.
+    maintenance.abort();
+    cancel_token.cancel();
+    task_manager.shutdown();
+    orchestrator.turns.shutdown_all().await;
+    let _ = tokio::fs::remove_file(daemon_info_path(state_dir)).await;
+
+    serve_res.map_err(AppError::Io)
+}
+
+pub(super) fn create_state_directory(state_dir: &Path) -> Result<(), AppError> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(state_dir)?;
+    Ok(())
+}
+
+fn acquire_daemon_lock(state_dir: &Path) -> Result<std::fs::File, AppError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(state_dir.join("daemon.lock"))?;
+    file.try_lock()
+        .map_err(|e| AppError::Runtime(format!("cannot own daemon state directory: {e}")))?;
+    Ok(file)
+}
+
+fn write_daemon_discovery_atomic(
+    state_dir: &Path,
+    info: &DaemonDiscoveryInfo,
+) -> Result<(), AppError> {
+    // NamedTempFile creates a private (0600 on Unix) file before writing the secret.
+    let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
+    serde_json::to_writer(&mut tmp, info).map_err(|e| AppError::Storage(e.to_string()))?;
+    tmp.flush()?;
+    tmp.persist(daemon_info_path(state_dir))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+mod discovery_token {
+    use crate::domain::ids::CoordinatorToken;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(
+        token: &CoordinatorToken,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(token.expose_secret())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<CoordinatorToken, D::Error> {
+        String::deserialize(deserializer).map(CoordinatorToken::from_raw)
+    }
+}

@@ -1,0 +1,362 @@
+#[path = "fixtures/peer.rs"]
+mod peer;
+#[path = "fixtures/wire.rs"]
+mod wire;
+
+use acpee::adapters::stdio_shim::{fetch_daemon_status, probe_existing_daemon};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+use wire::McpClient;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_acpee");
+
+struct Fixture {
+    root: tempfile::TempDir,
+    env_path: std::ffi::OsString,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin)?;
+        std::fs::copy(
+            std::env::current_exe()?,
+            bin.join(format!("grok{}", std::env::consts::EXE_SUFFIX)),
+        )?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let env_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))?;
+        Ok(Self { root, env_path })
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("state")
+    }
+
+    async fn daemon(&self) -> Result<Child> {
+        let child = Command::new(BINARY)
+            .arg("--state-dir")
+            .arg(self.state())
+            .args(["daemon", "run", "--bind", "127.0.0.1:0"])
+            .env("PATH", &self.env_path)
+            .env("ACPEE_FIXTURE_SECRET", "must be scrubbed")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(info) = probe_existing_daemon(&self.state()).await
+                    && Some(info.pid) == child.id()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .context("daemon discovery")?;
+        Ok(child)
+    }
+
+    fn coordinator(&self) -> Result<McpClient> {
+        let mut cmd = Command::new(BINARY);
+        cmd.arg("--state-dir").arg(self.state()).arg("stdio");
+        McpClient::spawn(cmd)
+    }
+}
+
+async fn wait(client: &mut McpClient) -> Result<Value> {
+    client
+        .call(
+            "await_events",
+            json!({"wake_on":"interrupt_or_all_done","timeout_secs":10}),
+        )
+        .await
+}
+
+async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path) -> Result<Value> {
+    let item = json!({"name":"builder","profile":"grok","role":"builder","workspace_mode":"shared","repo_root":repo});
+    let mut broken = item.clone();
+    broken["model"] = json!("unsupported");
+    let results = client
+        .call("spawn_agents", json!({"agents":[item,broken]}))
+        .await?;
+    let id = results[0]["agent_id"].clone();
+    ensure!(
+        id.is_string() && results[0]["acp_session_id"] == "fixture-session",
+        "spawn failed: {results}"
+    );
+    let error = results[1]["error"]
+        .as_str()
+        .context("missing batch failure")?;
+    ensure!(
+        error.contains("unsupported fixture model") && error.contains("fixture initialized"),
+        "{error}"
+    );
+
+    client
+        .call(
+            "dispatch_prompts",
+            json!({"items":[{"agent_id":id,"prompt":"build"}]}),
+        )
+        .await?;
+    let snapshot = wait(client).await?;
+    let permission = &snapshot["pending_interrupts"][0];
+    ensure!(
+        permission["kind"]["command_line"] == "cargo test",
+        "expected test permission: {snapshot}"
+    );
+    ensure!(snapshot["agents"][0]["current_tool_title"] == "Checking build");
+    let inspection = client
+        .call(
+            "inspect_agent",
+            json!({"agent_id":id,"include_files":false}),
+        )
+        .await?;
+    ensure!(
+        inspection["activity"]["current_tool_title"] == "Checking build"
+            && inspection["pending_interrupt"]["id"] == permission["id"],
+        "{inspection}"
+    );
+    client
+        .call(
+            "resolve_interrupt",
+            json!({"interrupt_id":permission["id"],"action":"allow_session"}),
+        )
+        .await?;
+
+    let snapshot = wait(client).await?;
+    let permission = &snapshot["agents"][0]["pending_interrupt"];
+    ensure!(
+        permission["kind"]["command_line"] == "git push"
+            && permission["kind"]["requires_human_elicitation"] == true,
+        "{snapshot}"
+    );
+    let args = json!({"interrupt_id":permission["id"],"action":"allow_once"});
+    let elicit = client
+        .request(
+            "tools/call",
+            json!({"name":"resolve_interrupt","arguments":args}),
+        )
+        .await?;
+    ensure!(
+        elicit["inputRequests"]["permission"]["method"] == "elicitation/create",
+        "{elicit}"
+    );
+    ensure!(
+        fetch_daemon_status(&fixture.state()).await?["pending_interrupts"][0]["id"]
+            == permission["id"]
+    );
+    client.request("tools/call",json!({"name":"resolve_interrupt","arguments":args,
+        "requestState":elicit["requestState"],"inputResponses":{"permission":{"action":"accept","content":{"approve":true}}}})).await?;
+
+    let snapshot = wait(client).await?;
+    ensure!(
+        snapshot["pending_interrupts"][0]["kind"]["question"] == "Which format?",
+        "{snapshot}"
+    );
+    client.call("resolve_interrupt", json!({"interrupt_id":snapshot["pending_interrupts"][0]["id"],"action":"answer","answer":"JSON"})).await?;
+    let snapshot = wait(client).await?;
+    ensure!(
+        snapshot["tasks"][0]["outcome"]["assistant_text"] == "finished turn 1",
+        "{snapshot}"
+    );
+    ensure!(
+        snapshot["tasks"][0]["outcome"]["structured_report"]["metadata"]
+            == json!({"checks":[true,3,{"label":"local"}]}),
+        "{snapshot}"
+    );
+    ensure!(snapshot["tasks"][0].get("prompt").is_none());
+    ensure!(snapshot["tasks"][0]["prompt_preview"] == "build");
+
+    let idle = client
+        .call(
+            "await_events",
+            json!({"wake_on":"any_event","timeout_secs":1,"since_seq":snapshot["seq"]}),
+        )
+        .await?;
+    ensure!(idle["timed_out"] == true);
+    let next = client
+        .call("await_events", json!({"timeout_secs":1}))
+        .await?;
+    ensure!(
+        next["timed_out"] == true,
+        "idle workers must not short-circuit the default wait"
+    );
+
+    client
+        .call(
+            "dispatch_prompts",
+            json!({"items":[{"agent_id":id,"prompt":"progress"}]}),
+        )
+        .await?;
+    let cursor = fetch_daemon_status(&fixture.state()).await?["seq"].clone();
+    let progress = client
+        .call(
+            "await_events",
+            json!({"wake_on":"any_activity","timeout_secs":4,"since_seq":cursor}),
+        )
+        .await?;
+    ensure!(
+        progress["agents"][0]["last_thought"] == "Making progress"
+            && progress["agents"][0]["status"] == "running_turn",
+        "{progress}"
+    );
+    let done = wait(client).await?;
+    ensure!(done["agents"][0]["last_assistant_line"] == "finished turn 2");
+    let inspection = client
+        .call(
+            "inspect_agent",
+            json!({"agent_id":id,"include_files":false}),
+        )
+        .await?;
+    ensure!(inspection["tasks"][0]["prompt"] == "progress");
+    ensure!(
+        inspection["stderr_tail"]
+            .as_str()
+            .is_some_and(|s| s.contains("fixture initialized"))
+    );
+    client
+        .call(
+            "dispatch_prompts",
+            json!({"items":[{"agent_id":id,"prompt":"cancel"}]}),
+        )
+        .await?;
+    ensure!(wait(client).await?["pending_interrupts"][0]["kind"]["command_line"] == "cargo check");
+    client
+        .call("steer_or_cancel", json!({"agent_id":id,"op":"cancel_turn"}))
+        .await?;
+    let cancelled = wait(client).await?;
+    ensure!(
+        cancelled["pending_interrupts"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    ensure!(
+        cancelled["tasks"][0]["status"] == "cancelled"
+            && cancelled["agents"][0]["status"] == "idle",
+        "{cancelled}"
+    );
+    Ok(id)
+}
+
+async fn verify_auth(fixture: &Fixture) -> Result<()> {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    let info = probe_existing_daemon(&fixture.state())
+        .await
+        .context("missing discovery")?;
+    for (method, path) in [("GET", "/v1/status"), ("POST", "/mcp/coordinator")] {
+        let socket = tokio::net::TcpStream::connect(info.bind).await?;
+        let (mut client, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+        tokio::spawn(connection);
+        let response = client
+            .send_request(
+                http::Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("Host", info.bind.to_string())
+                    .header("Authorization", "Bearer invalid")
+                    .body(Full::new(Bytes::new()))?,
+            )
+            .await?;
+        ensure!(response.status() == http::StatusCode::UNAUTHORIZED);
+    }
+    let mut cmd = Command::new(BINARY);
+    cmd.arg("worker-stdio")
+        .env("ACPEE_DAEMON_URL", info.base_url)
+        .env("ACPEE_WORKER_TOKEN", info.coordinator_token.expose_secret());
+    let response = McpClient::spawn(cmd)?
+        .request(
+            "tools/call",
+            json!({"name":"ask_coordinator","arguments":{"question":"wrong token"}}),
+        )
+        .await?;
+    ensure!(
+        response["isError"] == true,
+        "coordinator token was accepted on worker endpoint"
+    );
+    Ok(())
+}
+
+async fn daemon_wire() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.root.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    let mut daemon = fixture.daemon().await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            std::fs::metadata(fixture.state().join("daemon.json"))?
+                .permissions()
+                .mode()
+                & 0o777
+                == 0o600
+        );
+    }
+    verify_auth(&fixture).await?;
+    let mut client = fixture.coordinator()?;
+    let id = exercise_session(&fixture, &mut client, &repo).await?;
+    client.call("dispatch_prompts", json!({"items":[{"agent_id":id,"prompt":"descendant"}],"wait_mode":"until_interrupt_or_done"})).await?;
+    let failing = client.call("spawn_agents", json!({"agents":[{"name":"failing worker","profile":"grok","role":"custom","repo_root":repo}]})).await?;
+    let bad_id = &failing[0]["agent_id"];
+    client
+        .call(
+            "dispatch_prompts",
+            json!({"items":[{"agent_id":bad_id,"prompt":"fail"}]}),
+        )
+        .await?;
+    let error = client
+        .call(
+            "await_events",
+            json!({"wake_on":"interrupt_or_all_done","agent_ids":[bad_id],"timeout_secs":10}),
+        )
+        .await?;
+    ensure!(
+        error["tasks"][0]["error_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("fixture turn failed")),
+        "{error}"
+    );
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo.join("descendant.lock"))?;
+    ensure!(
+        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "fixture descendant must own its lock"
+    );
+    client.child.kill().await?;
+    daemon.kill().await?;
+    let mut restarted = fixture.daemon().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lock.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("descendant survived the daemon crash")?;
+    let snapshot = fetch_daemon_status(&fixture.state()).await?;
+    ensure!(
+        snapshot["agents"][0]["id"] == id && snapshot["agents"][0]["status"] == "failed",
+        "{snapshot}"
+    );
+    restarted.kill().await?;
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    if std::env::current_exe()?.file_stem() == Some(std::ffi::OsStr::new("grok")) {
+        peer::run().await
+    } else {
+        daemon_wire().await
+    }
+}

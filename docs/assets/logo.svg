@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="216" height="84" viewBox="0 0 216 84" role="img" aria-labelledby="title">
+  <title id="title">acpee · MCP over ACP</title>
+  <style>
+    .type { stroke: #545083 }
+    .prompt { stroke: #197867 }
+    .caption { fill: #5e6572 }
+    @media (prefers-color-scheme: dark) {
+      .type { stroke: #d3ceee }
+      .prompt { stroke: #64d5b3 }
+      .caption { fill: #a4acb9 }
+    }
+  </style>
+  <g fill="none" stroke-width="4" stroke-linecap="square" stroke-linejoin="bevel">
+    <path class="prompt" d="m18 18 10 10-10 10m16 0h8"/>
+    <g class="type">
+      <path d="M56 19h13l4 4v15H59l-4-4v-3l4-4h14"/>
+      <path d="M101 19H89l-5 5v9l5 5h12"/>
+      <path d="M113 47V19h13l5 5v9l-5 5h-13"/>
+      <path d="M160 38h-13l-5-5v-9l5-5h10l4 4v5h-19"/>
+      <path d="M191 38h-13l-5-5v-9l5-5h10l4 4v5h-19"/>
+    </g>
+  </g>
+  <text class="caption" x="108" y="68" text-anchor="middle" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" letter-spacing="1.8">MCP over ACP</text>
+</svg>
