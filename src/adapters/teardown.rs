@@ -35,7 +35,11 @@ pub(crate) async fn execute(state: &Path, dry: bool) -> Result<Report, AppError>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     }) else {
-        return Ok(Report::default());
+        let git = GitWorkspaceManager::configured(state.to_path_buf())?;
+        return Ok(Report {
+            draining: crate::ports::inventory::WorkspaceInventory::trash_pending(&git, !dry),
+            ..Default::default()
+        });
     };
     let lock = state.join("daemon.lock");
     for name in [
@@ -76,7 +80,7 @@ pub(crate) async fn execute(state: &Path, dry: bool) -> Result<Report, AppError>
             let path = if dry {
                 "/v1/teardown/preview"
             } else {
-                "/v1/teardown"
+                "/v1/teardown/backed-up"
             };
             let (status, body) = http_request(
                 http::Method::POST,
@@ -87,7 +91,7 @@ pub(crate) async fn execute(state: &Path, dry: bool) -> Result<Report, AppError>
             .await?;
             if !status.is_success() {
                 return Err(AppError::Runtime(format!(
-                    "daemon teardown returned HTTP {status}; a running daemon must support teardown"
+                    "daemon teardown returned HTTP {status}; restart older daemons with acpee 0.4.0 or later for backup-aware teardown"
                 )));
             }
             let Response(mut report) =

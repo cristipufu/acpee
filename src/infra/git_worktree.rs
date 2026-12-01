@@ -1,4 +1,7 @@
+mod backup;
 pub(crate) mod inventory;
+mod seed;
+pub(crate) mod trash;
 use crate::domain::agent::WorkspaceMode;
 use crate::domain::ids::AgentId;
 use crate::domain::path::strip_windows_verbatim_prefix;
@@ -15,10 +18,26 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 const GIT_SLOW_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Default)]
+struct GitOptions<'a> {
+    index: Option<&'a Path>,
+    alternate_objects: Option<&'a Path>,
+    limit: Option<Duration>,
+}
+impl GitOptions<'_> {
+    fn limited(duration: Duration) -> Self {
+        Self {
+            limit: Some(duration),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GitWorkspaceManager {
     base_dir: PathBuf,
     slow_timeout: Duration,
+    trash: Option<trash::Trash>,
 }
 
 impl GitWorkspaceManager {
@@ -27,11 +46,13 @@ impl GitWorkspaceManager {
         Self {
             base_dir,
             slow_timeout: GIT_SLOW_TIMEOUT,
+            trash: None,
         }
     }
 
     pub fn configured(base_dir: PathBuf) -> Result<Self, AppError> {
         let mut manager = Self::new(base_dir);
+        manager.trash = trash::Trash::for_state(&manager.base_dir);
         if let Some(value) = std::env::var_os("ACPEE_GIT_SLOW_TIMEOUT_SECS") {
             let seconds = value
                 .to_str()
@@ -87,6 +108,17 @@ impl GitWorkspaceManager {
         args: &[&str],
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<std::process::Output, AppError> {
+        self.git_with(cwd, args, cancel, GitOptions::default())
+            .await
+    }
+
+    async fn git_with(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        cancel: &tokio_util::sync::CancellationToken,
+        options: GitOptions<'_>,
+    ) -> Result<std::process::Output, AppError> {
         use super::process_group::SupervisedProcess;
         use tokio::io::AsyncReadExt;
         let mut operation = args;
@@ -94,6 +126,7 @@ impl GitWorkspaceManager {
             operation = &operation[2..];
         }
         let slow = operation.starts_with(&["worktree", "add"])
+            || operation.starts_with(&["worktree", "remove"])
             || matches!(
                 operation.first(),
                 Some(&"clone" | &"merge" | &"cherry-pick")
@@ -103,6 +136,7 @@ impl GitWorkspaceManager {
         } else {
             GIT_COMMAND_TIMEOUT
         };
+        let timeout = options.limit.unwrap_or(timeout);
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
             .args([
@@ -133,6 +167,20 @@ impl GitWorkspaceManager {
             "GIT_NAMESPACE",
         ] {
             cmd.env_remove(key);
+        }
+        if let Some(objects) = options.alternate_objects {
+            cmd.env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                std::env::join_paths([objects])
+                    .map_err(|error| AppError::Workspace(error.to_string()))?,
+            );
+        }
+        if let Some(index) = options.index {
+            cmd.env("GIT_INDEX_FILE", index);
+            for role in ["AUTHOR", "COMMITTER"] {
+                cmd.env(format!("GIT_{role}_NAME"), "acpee")
+                    .env(format!("GIT_{role}_EMAIL"), "acpee@localhost");
+            }
         }
         let mut pipes = SupervisedProcess::spawn(cmd).await?;
         drop(pipes.stdin);
@@ -172,6 +220,14 @@ impl GitWorkspaceManager {
 
 #[async_trait]
 impl WorkspaceManager for GitWorkspaceManager {
+    async fn seed(
+        &self,
+        workspace: &ProvisionedWorkspace,
+        patterns: Option<&[String]>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> crate::ports::workspace::SeedReport {
+        self.seed_cache(workspace, patterns, cancel).await
+    }
     fn existing_directory(&self, path: &Path) -> Result<PathBuf, AppError> {
         if !path.is_absolute() || !path.is_dir() {
             return Err(AppError::Workspace(format!(
@@ -211,6 +267,7 @@ impl WorkspaceManager for GitWorkspaceManager {
             None
         };
         Ok(ProvisionedWorkspace {
+            agent_name: None,
             mode: if member.is_some() {
                 WorkspaceMode::GitWorktree
             } else {
@@ -267,6 +324,7 @@ impl WorkspaceManager for GitWorkspaceManager {
 
         match mode {
             WorkspaceMode::Shared => Ok(ProvisionedWorkspace {
+                agent_name: None,
                 mode,
                 owned: false,
                 base: None,
@@ -307,6 +365,7 @@ impl WorkspaceManager for GitWorkspaceManager {
                     .unwrap_or(wt_dir);
 
                 Ok(ProvisionedWorkspace {
+                    agent_name: None,
                     mode,
                     repo_root: canonical_root,
                     owned: true,
@@ -361,6 +420,7 @@ impl WorkspaceManager for GitWorkspaceManager {
                     .unwrap_or(clone_dir);
 
                 Ok(ProvisionedWorkspace {
+                    agent_name: None,
                     mode,
                     repo_root: canonical_root,
                     owned: true,
@@ -501,11 +561,12 @@ impl WorkspaceManager for GitWorkspaceManager {
         })
     }
 
-    async fn rollback(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
-        self.discard(workspace, true).await
+    async fn preserve_before_stop(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
+        self.preserve(workspace).await
     }
+
     async fn cleanup(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
-        self.discard(workspace, false).await
+        self.discard(workspace).await
     }
 }
 

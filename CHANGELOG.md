@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+### Recover unfinished builder work
+
+Teardown and discard now save dirty files from an owned worktree or temporary clone to `refs/acpee-backup/<agent_id>` in the original repository. A failed backup keeps the workspace available for a retry. Preview with `teardown --dry-run` and look for `would_back_up`. The real report includes the recovery ref as `backup_ref`.
+
+### Close large worktrees without waiting for cache deletion
+
+acpee moves owned workspaces into private trash and unregisters them before returning. A detached process reclaims the disk space. The report’s `draining` field indicates pending deletion. Set `ACPEE_TRASH_DIR` to select a trash directory on the workspace volume. Locked worktrees and failed renames use the synchronous fallback.
+
+### Start builders with a warm cache
+
+List ignored build artifacts in `.worktreeinclude`, or supply `copy_ignored` per agent. New owned worktrees reuse matching files via copy-on-write where supported, preserving modification times and modes. Spawn results report how much was seeded. Filesystems without cloning start cold unless the daemon has `ACPEE_SEED_ALLOW_FULL_COPY=1`.
+
+### Clean up merged builder branches
+
+Teardown deletes an owned branch when all its commits are already in its creation base or the repository’s current HEAD, including fast-forward and merge-commit integrations. Branches with unique commits are retained and listed in `kept_branches`.
+
 ## 0.3.0
 
 ### Preview what closing a coordinator will remove

@@ -1,6 +1,6 @@
 [package]
 name = "acpee"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Stateless MCP server and Rust daemon for orchestrating coding agents over Agent Client Protocol (ACP)."
 license = "MIT"
@@ -15,6 +15,10 @@ default-members = [".", "src/domain"]
 resolver = "3"
 
 [dependencies]
+cap-std = "4"
+cap-fs-ext = "4"
+gix-ignore = "0.25"
+reflink-copy = { version = "0.1.33", features = ["cap-std"] }
 shlex = "1"
 acpee-domain = { path = "src/domain" }
 serde_with = { version = "3", default-features = false, features = ["std", "macros"] }
@@ -55,6 +59,7 @@ libc = "0.2"
 libproc = "0.15"
 
 [target.'cfg(windows)'.dependencies]
+winx = "0.36"
 win32job = "2.1"
 winsafe = { version = "0.0.29", features = ["kernel"] }
 

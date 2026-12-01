@@ -15,6 +15,7 @@ struct ReportDto {
     totals: Totals,
     kept_branches: BTreeSet<String>,
     pub daemon_stopped: bool,
+    draining: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -47,6 +48,8 @@ struct EntryDto {
     unmerged_commits: Option<u64>,
     removes: String,
     deletes_branch: bool,
+    would_back_up: bool,
+    backup_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     removed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

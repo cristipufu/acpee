@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ProvisionedWorkspace {
+    pub agent_name: Option<String>,
     pub mode: WorkspaceMode,
     pub owned: bool,
     pub base: Option<String>,
@@ -14,6 +15,28 @@ pub struct ProvisionedWorkspace {
     pub worktree_branch: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum SeedReport {
+    Copied {
+        files: u64,
+        bytes: u64,
+        reflinked: u64,
+        millis: u64,
+    },
+    Skipped {
+        skipped: String,
+    },
+    Error {
+        error: String,
+    },
+}
+impl SeedReport {
+    pub fn skipped(reason: &str) -> Self {
+        Self::Skipped {
+            skipped: reason.into(),
+        }
+    }
+}
 /// Strategy used by `merge_worktree` to integrate or discard a `git_worktree` builder's changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeStrategy {
@@ -21,7 +44,7 @@ pub enum MergeStrategy {
     MergeNoFf,
     /// Auto-snapshots uncommitted worktree edits and cherry-picks the commit onto `repo_root`'s current branch. Aborts cleanly on conflict.
     CherryPick,
-    /// Drops the builder's unmerged changes without touching `repo_root` (removes the worktree and temporary branch when `cleanup: true`).
+    /// Skips integration. With cleanup, saves dirty files to a backup ref and removes the owned workspace and temporary branch.
     Discard,
 }
 
@@ -36,6 +59,12 @@ pub struct WorkspaceMergeOutcome {
 
 #[async_trait]
 pub trait WorkspaceManager: Send + Sync {
+    async fn seed(
+        &self,
+        workspace: &ProvisionedWorkspace,
+        patterns: Option<&[String]>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> SeedReport;
     fn existing_directory(&self, path: &Path) -> Result<PathBuf, AppError>;
     async fn adopt(&self, repo: &Path, path: &Path) -> Result<ProvisionedWorkspace, AppError>;
     fn planned_cwd(&self, repo: &Path, id: &AgentId, mode: WorkspaceMode) -> PathBuf;
@@ -67,6 +96,8 @@ pub trait WorkspaceManager: Send + Sync {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError>;
+
+    async fn preserve_before_stop(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError>;
 
     async fn rollback(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
         self.cleanup(workspace).await

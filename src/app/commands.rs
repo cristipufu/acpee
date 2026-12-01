@@ -2,6 +2,7 @@ use crate::domain::agent::{RolePreset, WorkspaceMode};
 use crate::domain::ids::{AgentId, GroupId, TaskId};
 use crate::domain::interrupt::InterruptRecord;
 use crate::domain::task::{TaskLifecycleStatus, TurnOutcome};
+use crate::ports::workspace::SeedReport;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,7 @@ pub struct SpawnAgentRequest {
     pub role: RolePreset,
     pub repo_root: Option<PathBuf>,
     pub workspace_path: Option<PathBuf>,
+    pub copy_ignored: Option<Vec<String>>,
     pub worktree_of: Option<AgentId>,
     pub workspace_mode: Option<WorkspaceMode>,
     pub group_id: Option<GroupId>,
@@ -36,6 +38,7 @@ pub struct SpawnedAgentSummary {
     pub cwd: PathBuf,
     pub worktree_branch: Option<String>,
     pub acp_session_id: String,
+    pub seed: SeedReport,
 }
 
 /// Ordered batch result. Successful entries retain their original JSON fields.
@@ -46,6 +49,7 @@ pub enum SpawnResult {
         name: String,
         profile: String,
         error: String,
+        seed: SeedReport,
     },
 }
 

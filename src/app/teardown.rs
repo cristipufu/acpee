@@ -3,7 +3,7 @@ use crate::domain::agent::{AgentRecord, WorkspaceMode};
 use crate::domain::error::DomainError;
 use crate::domain::ids::AgentId;
 use crate::ports::inventory::{
-    BranchCleanup, WorkspaceInspection, WorkspaceInventory, WorkspaceTarget,
+    BranchCleanup, Removal, WorkspaceInspection, WorkspaceInventory, WorkspaceTarget,
 };
 use crate::ports::{error::AppError, repository::StateRepository, runtime::ProcessReaper};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +17,7 @@ pub(crate) struct Report {
     pub(crate) totals: Totals,
     pub(crate) kept_branches: BTreeSet<String>,
     pub(crate) daemon_stopped: bool,
+    pub(crate) draining: bool,
     pub(crate) error: Option<String>,
 }
 #[derive(Default)]
@@ -40,6 +41,8 @@ pub(crate) struct Entry {
     pub(crate) unmerged_commits: Option<u64>,
     pub(crate) removes: String,
     pub(crate) deletes_branch: bool,
+    pub(crate) would_back_up: bool,
+    pub(crate) backup_ref: Option<String>,
     pub(crate) removed: Option<bool>,
     pub(crate) branch_deleted: Option<bool>,
     pub(crate) error: Option<String>,
@@ -71,6 +74,7 @@ fn footprint(record: &AgentRecord) -> WorkspaceTarget {
     let i = &record.info;
     WorkspaceTarget {
         id: i.id.to_string(),
+        name: Some(i.name.clone()),
         owned: i.workspace_owned,
         base: i.workspace_base.clone(),
         mode: i.workspace_mode,
@@ -145,13 +149,19 @@ impl Teardown {
             Some(db) => db.list_agents()?,
             None => vec![],
         };
+        self.inventory.trash_pending(!dry);
+        let mut report = Report::default();
+        let mut plan = self.collect_workspaces(&agents, &mut report).await;
+        if !dry {
+            for item in &mut plan {
+                self.back_up(item).await;
+            }
+        }
         let mut errors = if dry {
             BTreeMap::new()
         } else {
             self.stop_workers(live, &agents).await?
         };
-        let mut report = Report::default();
-        let plan = self.collect_workspaces(&agents, &mut report).await;
         let protected: BTreeSet<_> = agents
             .iter()
             .filter(|a| errors.contains_key(a.info.id.as_str()))
@@ -199,6 +209,7 @@ impl Teardown {
                 .filter(|a| a.unmerged_commits.unwrap_or(0) > 0)
                 .count(),
         };
+        report.draining = self.inventory.trash_pending(false);
         Ok(report)
     }
 
@@ -251,9 +262,30 @@ impl Teardown {
         }
         plan
     }
+    async fn back_up(&self, item: &mut Planned) {
+        if item.row.error.is_none()
+            && let Some(target) = &item.target
+        {
+            match self.inventory.backup(target, &item.inspection).await {
+                Ok(Some(reference)) => item.row.backup_ref = Some(reference),
+                Ok(None) => {}
+                Err(error) => item.row.error = Some(format!("workspace backup failed: {error}")),
+            }
+        }
+    }
+
     async fn apply(&self, item: &mut Planned) {
-        let mut removed = false;
-        let mut deleted = false;
+        // Recheck identity, branch and content once all writers have stopped.
+        if item.row.error.is_none()
+            && let Some(target) = &item.target
+            && target.owned
+        {
+            match self.inventory.inspect_target(target).await {
+                Ok(view) => item.inspection = view,
+                Err(error) => item.row.error = Some(error.to_string()),
+            }
+        }
+        let mut removal = Removal::default();
         if item.row.error.is_none()
             && let Some(target) = &item.target
         {
@@ -263,8 +295,7 @@ impl Teardown {
                     target,
                     &item.inspection,
                     BranchCleanup::IfClean,
-                    &mut removed,
-                    &mut deleted,
+                    &mut removal,
                 )
                 .await
                 .and_then(|()| {
@@ -279,8 +310,11 @@ impl Teardown {
                 item.row.error = Some(e.to_string());
             }
         }
-        item.row.removed = Some(removed);
-        item.row.branch_deleted = Some(deleted);
+        if removal.backup_ref.is_some() {
+            item.row.backup_ref = removal.backup_ref;
+        }
+        item.row.removed = Some(removal.removed);
+        item.row.branch_deleted = Some(removal.branch_deleted);
     }
 
     async fn plan(&self, mut row: Entry, target: WorkspaceTarget, orphan: bool) -> Planned {
@@ -298,6 +332,8 @@ impl Teardown {
             }
         };
         row.deletes_branch = inspection.deletes_branch();
+        row.would_back_up =
+            target.owned && !inspection.unfinished && inspection.dirty.is_some_and(|n| n > 0);
         row.uncommitted_files = inspection.dirty;
         row.unmerged_commits = inspection.commits;
         if inspection.exists || inspection.registered {

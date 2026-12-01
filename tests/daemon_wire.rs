@@ -1,5 +1,7 @@
 #[path = "fixtures/creation.rs"]
 mod creation;
+#[path = "fixtures/worktree_lifecycle.rs"]
+mod lifecycle;
 #[path = "fixtures/peer.rs"]
 mod peer;
 #[path = "fixtures/rolling.rs"]
@@ -52,11 +54,19 @@ impl Fixture {
         self.daemon_with_timeout(300).await
     }
     async fn daemon_with_timeout(&self, seconds: u32) -> Result<Child> {
+        self.daemon_with_copy_policy(seconds, false).await
+    }
+    async fn daemon_with_copy_policy(&self, seconds: u32, allow_copy: bool) -> Result<Child> {
         std::fs::create_dir_all(self.state())?;
         let child = Command::new(BINARY)
             .arg("--state-dir")
             .arg(self.state())
             .args(["daemon", "run", "--background", "--bind", "127.0.0.1:0"])
+            .env("ACPEE_TRASH_DIR", self.root.path().join("trash"))
+            .env(
+                "ACPEE_SEED_ALLOW_FULL_COPY",
+                if allow_copy { "1" } else { "0" },
+            )
             .env("ACPEE_GIT_SLOW_TIMEOUT_SECS", seconds.to_string())
             .env("RUST_LOG", "acpee=info")
             .env("PATH", &self.env_path)
@@ -570,11 +580,16 @@ async fn main() -> Result<()> {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
         _ => {
-            teardown::live().await?;
-            teardown::offline().await?;
-            teardown::adopted().await?;
-            rolling::exercise().await?;
-            creation::exercise().await?;
+            lifecycle::backups().await.context("lifecycle::backups")?;
+            lifecycle::branches_and_trash()
+                .await
+                .context("lifecycle::branches_and_trash")?;
+            lifecycle::seeding().await.context("lifecycle::seeding")?;
+            teardown::live().await.context("teardown::live")?;
+            teardown::offline().await.context("teardown::offline")?;
+            teardown::adopted().await.context("teardown::adopted")?;
+            rolling::exercise().await.context("rolling::exercise")?;
+            creation::exercise().await.context("creation::exercise")?;
             daemon_wire().await
         }
     }

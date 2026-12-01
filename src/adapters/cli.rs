@@ -19,6 +19,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(hide = true)]
+    DrainTrash,
     /// Run as an MCP stdio shim for Coordinator hosts, auto-spawning the background daemon if needed.
     Stdio,
     /// Internal stdio-to-HTTP bridge injected into ACP workers that only support stdio MCP servers.
@@ -73,35 +75,7 @@ pub fn resolve_state_dir(override_dir: Option<PathBuf>) -> PathBuf {
         return PathBuf::from(env_dir);
     }
 
-    #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-            && !local_app_data.is_empty()
-        {
-            return PathBuf::from(local_app_data).join("acpee");
-        }
-        if let Some(user_profile) = std::env::var_os("USERPROFILE")
-            && !user_profile.is_empty()
-        {
-            return PathBuf::from(user_profile).join(".acpee");
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME")
-            && !xdg_state.is_empty()
-        {
-            return PathBuf::from(xdg_state).join("acpee");
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return PathBuf::from(home).join(".local/state/acpee");
-        }
-    }
-
-    std::env::temp_dir().join("acpee-state")
+    crate::infra::state_path::default_root()
 }
 
 impl Cli {
@@ -135,6 +109,7 @@ impl Cli {
         let state_dir = resolve_state_dir(self.state_dir);
 
         match self.command {
+            Command::DrainTrash => crate::infra::git_worktree::trash::drain(&state_dir)?,
             Command::Stdio => {
                 run_coordinator_stdio_shim(&state_dir).await?;
             }

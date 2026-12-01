@@ -9,7 +9,7 @@ use crate::ports::runtime::{
     AgentRuntime, LoopbackMcpEndpoint, RuntimeEventSink, SpawnSessionSpec,
 };
 use crate::ports::workspace::{
-    MergeStrategy, ProvisionedWorkspace, WorkspaceManager, WorkspaceMergeOutcome,
+    MergeStrategy, ProvisionedWorkspace, SeedReport, WorkspaceManager, WorkspaceMergeOutcome,
 };
 use std::sync::Arc;
 
@@ -68,6 +68,7 @@ impl WorkspaceService {
                         name: req.name,
                         profile: req.profile,
                         error: error.to_string(),
+                        seed: SeedReport::skipped("workspace was not created"),
                     },
                 )),
             }
@@ -84,7 +85,10 @@ impl WorkspaceService {
                 running.spawn(async move {
                     let name = req.name.clone();
                     let profile = req.profile.clone();
-                    let result = match service.spawn_single_agent(req, info.clone(), &cancel).await
+                    let mut seed = SeedReport::skipped("workspace was not created");
+                    let result = match service
+                        .spawn_single_agent(req, info.clone(), &cancel, &mut seed)
+                        .await
                     {
                         Ok(agent) => SpawnResult::Spawned(agent),
                         Err(error) => {
@@ -97,6 +101,7 @@ impl WorkspaceService {
                                 name,
                                 profile,
                                 error: failure.to_string(),
+                                seed,
                             }
                         }
                     };
@@ -142,6 +147,7 @@ impl WorkspaceService {
         self.registry.kill(id).await?;
         self.workspaces
             .rollback(&ProvisionedWorkspace {
+                agent_name: Some(info.name),
                 mode: info.workspace_mode,
                 owned: info.workspace_owned,
                 base: info.workspace_base,
@@ -281,6 +287,7 @@ impl WorkspaceService {
         req: SpawnAgentRequest,
         mut info: AgentInfo,
         cancel: &tokio_util::sync::CancellationToken,
+        seed: &mut SeedReport,
     ) -> Result<SpawnedAgentSummary, AppError> {
         let profile = self
             .profiles
@@ -288,7 +295,12 @@ impl WorkspaceService {
             .ok_or_else(|| DomainError::ProfileNotFound(req.profile.clone()))?;
 
         let agent_id = info.id.clone();
-        let (provisioned, attachment) = self.prepare_workspace(&info, &req, cancel).await?;
+        let (mut provisioned, attachment) = self.prepare_workspace(&info, &req, cancel).await?;
+        provisioned.agent_name = Some(info.name.clone());
+        *seed = self
+            .workspaces
+            .seed(&provisioned, req.copy_ignored.as_deref(), cancel)
+            .await;
 
         let worker_token = WorkerToken::generate();
         let spec = SpawnSessionSpec {
@@ -342,6 +354,7 @@ impl WorkspaceService {
             cwd: info.cwd,
             worktree_branch: info.worktree_branch,
             acp_session_id,
+            seed: seed.clone(),
         };
 
         Ok(summary)
@@ -380,6 +393,7 @@ impl WorkspaceService {
             ));
         }
         let workspace = ProvisionedWorkspace {
+            agent_name: Some(record.info.name),
             mode: record.info.workspace_mode,
             owned: record.info.workspace_owned,
             base: record.info.workspace_base,
@@ -391,6 +405,9 @@ impl WorkspaceService {
             return Err(AppError::Workspace(
                 "merge requires a git_worktree workspace".into(),
             ));
+        }
+        if cleanup && strategy == MergeStrategy::Discard {
+            self.workspaces.preserve_before_stop(&workspace).await?;
         }
         if cleanup {
             let attached = self.registry.attached_sessions(agent_id)?;

@@ -1,6 +1,7 @@
 use super::JsonModel;
 use crate::app::{orchestrator::*, views::*};
 use crate::domain::{agent::*, ids::*, interrupt::*, task::*};
+use crate::ports::workspace::SeedReport;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -28,6 +29,8 @@ pub(crate) struct SpawnAgentRequestDto {
     /// Absolute existing directory prepared by the caller, outside the acpee state directory. Supply repo_root for repository membership. The caller retains ownership. Omit worktree_of and workspace_mode.
     #[serde(default)]
     workspace_path: Option<PathBuf>,
+    /// Gitignore-style patterns for seeding ignored files into a newly created worktree. Overrides .worktreeinclude. An empty array disables seeding.
+    copy_ignored: Option<Vec<String>>,
     /// Optional workspace isolation override (`"git_worktree"`, `"shared"`, or `"temp_clone"`). When omitted, `"builder"` defaults to `"git_worktree"` and `"advisor"` defaults to `"shared"`. Omit when attaching to a builder.
     #[serde(default)]
     #[serde_as(as = "Option<JsonModel>")]
@@ -135,6 +138,8 @@ pub(crate) struct SpawnedAgentSummaryDto {
     cwd: PathBuf,
     worktree_branch: Option<String>,
     acp_session_id: String,
+    #[serde_as(as = "JsonModel")]
+    seed: SeedReport,
 }
 json_model!(SpawnedAgentSummary, SpawnedAgentSummaryDto, serialize);
 
@@ -148,6 +153,8 @@ pub(crate) enum SpawnResultDto {
         name: String,
         profile: String,
         error: String,
+        #[serde_as(as = "JsonModel")]
+        seed: SeedReport,
     },
 }
 json_model!(SpawnResult, SpawnResultDto, serialize);
@@ -231,3 +238,21 @@ pub(crate) struct AgentInspectionDto {
     tasks: Vec<TaskRecord>,
 }
 json_model!(AgentInspection, AgentInspectionDto, serialize);
+
+#[derive(Serialize)]
+#[serde(remote = "SeedReport", untagged)]
+enum SeedReportDto {
+    Copied {
+        files: u64,
+        bytes: u64,
+        reflinked: u64,
+        millis: u64,
+    },
+    Skipped {
+        skipped: String,
+    },
+    Error {
+        error: String,
+    },
+}
+json_model!(SeedReport, SeedReportDto, serialize);

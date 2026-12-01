@@ -6,12 +6,20 @@ use std::path::PathBuf;
 #[derive(Clone)]
 pub(crate) struct WorkspaceTarget {
     pub id: String,
+    pub name: Option<String>,
     pub mode: WorkspaceMode,
     pub owned: bool,
     pub base: Option<String>,
     pub cwd: PathBuf,
     pub repo: PathBuf,
     pub branch: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Removal {
+    pub removed: bool,
+    pub branch_deleted: bool,
+    pub backup_ref: Option<String>,
 }
 
 #[derive(Default)]
@@ -23,6 +31,7 @@ pub(crate) struct WorkspaceInspection {
     pub tip: Option<String>,
     pub(crate) branch_elsewhere: bool,
     pub(crate) unfinished: bool,
+    pub(crate) locked: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BranchCleanup {
@@ -52,12 +61,17 @@ pub(crate) trait WorkspaceInventory: Send + Sync {
         &self,
         target: &WorkspaceTarget,
     ) -> Result<WorkspaceInspection, AppError>;
+    fn trash_pending(&self, sweep: bool) -> bool;
+    async fn backup(
+        &self,
+        target: &WorkspaceTarget,
+        view: &WorkspaceInspection,
+    ) -> Result<Option<String>, AppError>;
     async fn remove_target(
         &self,
         target: &WorkspaceTarget,
         view: &WorkspaceInspection,
         policy: BranchCleanup,
-        removed: &mut bool,
-        branch_deleted: &mut bool,
+        result: &mut Removal,
     ) -> Result<(), AppError>;
 }

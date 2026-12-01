@@ -158,6 +158,19 @@ To run a worker in a directory you prepared, pass an absolute `workspace_path` o
 
 `workspace_owned` in status tells you who handles cleanup. It is true for worktrees and clones acpee creates. Caller-provided directories, their branches, and shared workspaces stay with the caller.
 
+### Seed a warm build cache
+
+Add a `.worktreeinclude` file to the root of your repository. For example, to reuse a Rust build cache while leaving out incremental compilation data:
+
+```gitignore
+target/
+!target/**/incremental/
+```
+
+Only Git-ignored files matching these patterns are eligible. On a new owned worktree, acpee seeds them before the harness starts and preserves each file’s mode and modification time. Set `copy_ignored` on a spawn entry to override the file, or pass `[]` to start cold. Adopted and shared workspaces skip seeding.
+
+acpee requests copy-on-write clones on APFS, Linux filesystems with reflink support, and Windows volumes with block cloning. A filesystem that cannot clone starts cold by default. Set `ACPEE_SEED_ALLOW_FULL_COPY=1` in the daemon environment to allow conventional copies. `ACPEE_SEED_TIMEOUT_SECS` defaults to 300. The spawn result’s `seed` reports files, logical bytes, the number of files reflinked, and milliseconds, or a skip reason or error. A seed failure still starts the worker.
+
 ### Choose a model and reasoning effort
 
 Call `list_profiles` with `{"profile":"claude"}` to see the model names and values offered by your installed adapter. Add the chosen `model` to that call to see its effort levels. Pass `repo_root` too when the project has its own harness settings.
@@ -203,10 +216,24 @@ acpee --state-dir <dir> teardown --dry-run
 acpee --state-dir <dir> teardown
 ```
 
-1. **Preview loss.** Read `agents`, `orphans`, and `totals`. Each row shows the dirty file count (tracked changes plus non-ignored untracked files), commits since the workspace was created, the planned removal, and whether its branch would be deleted. A `null` count means unknown.
-2. **Tear down.** The command stops the workers, removes owned worktrees and clones, and stops a running daemon. It works offline too. Only an owned branch with zero commits beyond its creation base is eligible for deletion. See `kept_branches` for retained branches.
-3. **Check the result.** Both commands print one JSON object. A real run adds `removed` and `branch_deleted` per row. Exit code 1 means an error occurred. Inspect the errors and retry before deleting the state directory. Successful cleanup leaves the directory available to the caller. Live teardown requires a daemon running 0.3.0 or later. An older state directory can be torn down offline.
+1. **Preview.** Read `agents`, `orphans`, and `totals`. Each row shows the dirty file count, `would_back_up`, planned removal, and `unmerged_commits`. That count covers branch commits reachable from neither its creation base nor the repository’s current HEAD. A `null` count means unknown.
+2. **Tear down.** acpee saves dirty owned workspaces, stops workers, removes their workspaces, then stops the daemon. A real report includes `backup_ref`, `removed`, and `branch_deleted`. Branches with unique commits appear in `kept_branches`. Caller-owned directories stay in place.
+3. **Check the exit code.** Exit 1 identifies an error in the JSON report. A failed backup leaves that workspace in place. Retry before deleting the state directory. Backup-aware live teardown requires a 0.4.0 or newer daemon. Offline teardown also works on older state directories.
 
+**Background deletion.** When possible, acpee moves the checkout into private trash on the same filesystem and unregisters it immediately. `removed: true` means the workspace is out of place. `draining: true` means trash remained when the report was generated. Disk space returns as the background process deletes files. Startup and teardown retry leftover trash. Locked worktrees and failed renames use synchronous removal.
+
+For a custom coordinator state directory, trash defaults to `trash/` under acpee’s platform state root (typically `~/.local/state/acpee/trash` or `%LOCALAPPDATA%\acpee\trash`). When that root is the coordinator state directory, trash uses its sibling `acpee-trash`. Set `ACPEE_TRASH_DIR` to a dedicated absolute directory outside the coordinator state directory on the same volume.
+
+### Recover a workspace backup
+
+Before removing a dirty owned worktree or clone, including a discard, acpee records a commit under `refs/acpee-backup/<agent_id>` in the original repository. It captures the current contents of modified, deleted and non-ignored untracked files. Ignored build output and changes inside submodules are excluded. The original staging index and stash stay untouched.
+
+```sh
+git for-each-ref refs/acpee-backup
+git show refs/acpee-backup/<agent_id>
+git worktree add -b recovered-builder ../recovered-builder refs/acpee-backup/<agent_id>
+git update-ref -d refs/acpee-backup/<agent_id>
+```
 
 ### Permissions and daemon state
 

@@ -92,6 +92,7 @@ fn build_http_router(
         .route("/v1/status", get(status_handler))
         .nest_service("/mcp/coordinator", coord_service)
         .route("/v1/teardown", post(teardown_handler))
+        .route("/v1/teardown/backed-up", post(teardown_handler))
         .route("/v1/teardown/preview", post(preview_handler))
         .route_layer(middleware::from_fn_with_state(
             token,
@@ -227,6 +228,7 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
     let acpee_exe = std::env::current_exe()?;
 
     let git = Arc::new(GitWorkspaceManager::configured(state_dir.to_path_buf())?);
+    crate::ports::inventory::WorkspaceInventory::trash_pending(&*git, true);
     let records = repo.list_agents()?;
     let orphans = git
         .sweep_orphans(

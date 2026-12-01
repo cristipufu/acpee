@@ -6,13 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-fn agent(name: &str, repo: &Path) -> Value {
+pub(super) fn agent(name: &str, repo: &Path) -> Value {
     json!({"name":name,"profile":"grok","role":"builder","repo_root":repo})
 }
 
-async fn teardown(f: &Fixture, dry: bool, code: i32) -> Result<Value> {
+pub(super) async fn teardown(f: &Fixture, dry: bool, code: i32) -> Result<Value> {
     let mut cmd = Command::new(BINARY);
-    cmd.arg("--state-dir").arg(f.state()).arg("teardown");
+    cmd.env("ACPEE_TRASH_DIR", f.root.path().join("trash"))
+        .arg("--state-dir")
+        .arg(f.state())
+        .arg("teardown");
     if dry {
         cmd.arg("--dry-run");
     }
@@ -30,7 +33,7 @@ async fn teardown(f: &Fixture, dry: bool, code: i32) -> Result<Value> {
     Ok(report)
 }
 
-fn row<'a>(report: &'a Value, name: &str) -> Result<&'a Value> {
+pub(super) fn row<'a>(report: &'a Value, name: &str) -> Result<&'a Value> {
     report["agents"]
         .as_array()
         .context("missing agents")?
@@ -39,11 +42,11 @@ fn row<'a>(report: &'a Value, name: &str) -> Result<&'a Value> {
         .with_context(|| format!("agent {name}: {report}"))
 }
 
-fn cwd(row: &Value) -> Result<PathBuf> {
+pub(super) fn cwd(row: &Value) -> Result<PathBuf> {
     Ok(row["cwd"].as_str().context("missing cwd")?.into())
 }
 
-async fn spawn(client: &mut McpClient, requests: Vec<Value>) -> Result<Vec<Value>> {
+pub(super) async fn spawn(client: &mut McpClient, requests: Vec<Value>) -> Result<Vec<Value>> {
     let response = client
         .call("spawn_agents", json!({"agents":requests}))
         .await?;
@@ -327,7 +330,7 @@ pub(super) async fn adopted() -> Result<()> {
     ensure!(
         owned["removes"] == "nothing"
             && owned["removed"] == false
-            && owned["unmerged_commits"] == 1,
+            && owned["unmerged_commits"] == 0,
         "{done}"
     );
     ensure!(plain.is_dir() && managed.join("feature").exists());

@@ -16,7 +16,7 @@ pub(crate) enum MergeStrategyDto {
     MergeNoFf,
     /// Auto-snapshots uncommitted worktree edits and cherry-picks the commit onto `repo_root`'s current branch. Aborts cleanly on conflict.
     CherryPick,
-    /// Drops the builder's unmerged changes without touching `repo_root` (removes the worktree and temporary branch when `cleanup: true`).
+    /// Skips integration. With cleanup, saves dirty files to a backup ref and removes the owned workspace and temporary branch.
     Discard,
 }
 json_model!(MergeStrategy, MergeStrategyDto, serialize, deserialize);

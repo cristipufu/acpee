@@ -225,7 +225,7 @@ pub struct MergeWorktreeParams {
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "String")]
     pub agent_id: AgentId,
-    /// Integration strategy: `"merge_no_ff"` (recommended — commits dirty worktree state onto `acpee/<agent_id>` and merges into `repo_root`), `"cherry_pick"`, or `"discard"` (drop changes). If a conflict occurs, the merge is aborted cleanly and the builder's worktree is preserved.
+    /// Integration strategy: `"merge_no_ff"` (recommended — commits dirty worktree state onto `acpee/<agent_id>` and merges into `repo_root`), `"cherry_pick"`, or `"discard"` (skip integration and back up dirty files during cleanup). If a conflict occurs, the merge is aborted cleanly and the builder's worktree is preserved.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "crate::wire::MergeStrategyDto")]
     pub strategy: MergeStrategy,

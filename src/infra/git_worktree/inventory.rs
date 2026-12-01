@@ -15,7 +15,7 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::Workspace(message.into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.strip_prefix("agt_")
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
@@ -44,12 +44,12 @@ fn directory(path: &Path) -> Result<bool, AppError> {
 }
 
 #[cfg(windows)]
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_attributes() & 0x400 != 0
 }
 #[cfg(not(windows))]
-fn is_link(meta: &std::fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
@@ -197,8 +197,11 @@ impl GitWorkspaceManager {
                 view.dirty = self.dirty_count(&target.cwd).await;
                 if let Some(base) = &target.base
                     && target.branch.as_deref().is_none_or(|b| b == branch)
+                    && !branch.is_empty()
                 {
-                    view.commits = self.count_since(&target.cwd, base, "HEAD").await;
+                    view.commits = self
+                        .count_unmerged(&target.repo, base, &format!("refs/heads/{branch}"), None)
+                        .await;
                 }
             }
             return Ok(view);
@@ -219,7 +222,18 @@ impl GitWorkspaceManager {
         {
             return Err(invalid("workspace ownership mismatch"));
         }
-        if view.exists {
+        if view.exists && !unfinished {
+            let actual = self
+                .run_git(&expected, &["rev-parse", "--show-toplevel"])
+                .await?;
+            if normalized(Path::new(actual.trim())) != expected {
+                return Err(invalid(
+                    "workspace Git root no longer matches its owned directory",
+                ));
+            }
+            if target.mode == WorkspaceMode::TempClone && !directory(&expected.join(".git"))? {
+                return Err(invalid("owned clone is missing its Git directory"));
+            }
             view.dirty = self.dirty_count(&expected).await;
         }
         let base = owner.and_then(|o| o.base).or_else(|| target.base.clone());
@@ -227,7 +241,17 @@ impl GitWorkspaceManager {
             if view.exists
                 && let Some(base) = base
             {
-                view.commits = self.count_since(&expected, &base, "HEAD").await;
+                let tip = self
+                    .run_git(&expected, &["rev-parse", "--verify", "HEAD"])
+                    .await?;
+                view.commits = self
+                    .count_unmerged(
+                        &target.repo,
+                        &base,
+                        tip.trim(),
+                        Some(&expected.join(".git/objects")),
+                    )
+                    .await;
             }
             return Ok(view);
         }
@@ -286,25 +310,39 @@ impl GitWorkspaceManager {
                     }),
             };
             if let Some(base) = base {
-                view.commits = self.count_since(&target.repo, &base, tip).await;
+                view.commits = self.count_unmerged(&target.repo, &base, tip, None).await;
             }
         }
         Ok(view)
     }
 
-    async fn count_since(&self, repo: &Path, base: &str, tip: &str) -> Option<u64> {
+    async fn count_unmerged(
+        &self,
+        repo: &Path,
+        base: &str,
+        tip: &str,
+        alternate_objects: Option<&Path>,
+    ) -> Option<u64> {
         if ![40, 64].contains(&base.len()) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        self.run_git(
-            repo,
-            &["rev-list", "--count", &format!("{base}..{tip}"), "--"],
-        )
-        .await
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+        let result = self
+            .git_with(
+                repo,
+                &["rev-list", "--count", tip, "--not", base, "HEAD", "--"],
+                &tokio_util::sync::CancellationToken::new(),
+                GitOptions {
+                    alternate_objects,
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()?;
+        std::str::from_utf8(&result.stdout)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     async fn orphan_repository(
@@ -338,14 +376,15 @@ impl GitWorkspaceManager {
             let path = self.base_dir.join(&folder).join(&id);
             let result = async {
                 let target = self.orphan_target(&id, &folder, known_repos).await?;
-                if target.mode == WorkspaceMode::GitWorktree && self.initializing(&target).await? {
+                if target.mode == WorkspaceMode::GitWorktree
+                    && self.lock_reason(&target).await?.as_deref() == Some("initializing")
+                {
                     let view = self.inspect(&target, true).await?;
                     self.remove_target(
                         &target,
                         &view,
                         BranchCleanup::IfClean,
-                        &mut false,
-                        &mut false,
+                        &mut Removal::default(),
                     )
                     .await?;
                     return Ok(true);
@@ -363,49 +402,66 @@ impl GitWorkspaceManager {
         Ok(retained)
     }
 
-    async fn initializing(&self, target: &WorkspaceTarget) -> Result<bool, AppError> {
+    async fn lock_reason(&self, target: &WorkspaceTarget) -> Result<Option<String>, AppError> {
         let output = self
             .run_git(&target.repo, &["worktree", "list", "--porcelain", "-z"])
             .await?;
-        Ok(output.split("\0\0").any(|entry| {
+        Ok(output.split("\0\0").find_map(|entry| {
             let mut fields = entry.split('\0');
-            fields
+            let matched = fields
                 .next()
                 .and_then(|f| f.strip_prefix("worktree "))
-                .is_some_and(|path| normalized(Path::new(path)) == normalized(&target.cwd))
-                && fields.any(|f| f == "locked initializing")
+                .is_some_and(|path| normalized(Path::new(path)) == normalized(&target.cwd));
+            matched
+                .then(|| {
+                    fields.find_map(|f| {
+                        f.strip_prefix("locked ")
+                            .or_else(|| (f == "locked").then_some(""))
+                            .map(str::to_owned)
+                    })
+                })
+                .flatten()
         }))
     }
 
-    pub(super) async fn discard(
-        &self,
-        workspace: &ProvisionedWorkspace,
-        unfinished: bool,
-    ) -> Result<(), AppError> {
-        if !workspace.owned {
-            return Ok(());
+    pub(super) async fn preserve(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
+        if workspace.owned {
+            let target = Self::target(workspace)?;
+            let view = self.inspect_target(&target).await?;
+            self.backup_changes(&target, &view).await?;
         }
+        Ok(())
+    }
+
+    fn target(workspace: &ProvisionedWorkspace) -> Result<WorkspaceTarget, AppError> {
         let id = workspace
             .cwd
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("missing workspace ID"))?;
-        let target = WorkspaceTarget {
+        Ok(WorkspaceTarget {
             id: id.into(),
+            name: workspace.agent_name.clone(),
             mode: workspace.mode,
             owned: workspace.owned,
             base: workspace.base.clone(),
             cwd: workspace.cwd.clone(),
             repo: workspace.repo_root.clone(),
             branch: workspace.worktree_branch.clone(),
-        };
-        let view = self.inspect(&target, unfinished).await?;
+        })
+    }
+
+    pub(super) async fn discard(&self, workspace: &ProvisionedWorkspace) -> Result<(), AppError> {
+        if !workspace.owned {
+            return Ok(());
+        }
+        let target = Self::target(workspace)?;
+        let view = self.inspect_target(&target).await?;
         self.remove_target(
             &target,
             &view,
             BranchCleanup::Discard,
-            &mut false,
-            &mut false,
+            &mut Removal::default(),
         )
         .await
     }
@@ -419,8 +475,7 @@ impl GitWorkspaceManager {
             &target,
             &view,
             BranchCleanup::Discard,
-            &mut false,
-            &mut false,
+            &mut Removal::default(),
         )
         .await
     }
@@ -483,6 +538,7 @@ impl WorkspaceInventory for GitWorkspaceManager {
         };
         Ok(WorkspaceTarget {
             id: id.into(),
+            name: None,
             owned: true,
             base: None,
             mode,
@@ -495,28 +551,68 @@ impl WorkspaceInventory for GitWorkspaceManager {
         &self,
         target: &WorkspaceTarget,
     ) -> Result<WorkspaceInspection, AppError> {
-        let unfinished = target.owned
-            && target.mode == WorkspaceMode::GitWorktree
-            && self.initializing(target).await?;
-        self.inspect(target, unfinished).await
+        let lock = if target.owned && target.mode == WorkspaceMode::GitWorktree {
+            self.lock_reason(target).await?
+        } else {
+            None
+        };
+        let mut view = self
+            .inspect(
+                target,
+                target.name.is_none() && lock.as_deref() == Some("initializing"),
+            )
+            .await?;
+        view.locked = lock.is_some();
+        Ok(view)
+    }
+    fn trash_pending(&self, sweep: bool) -> bool {
+        self.trash.as_ref().is_some_and(|t| t.pending(sweep))
+    }
+    async fn backup(
+        &self,
+        target: &WorkspaceTarget,
+        view: &WorkspaceInspection,
+    ) -> Result<Option<String>, AppError> {
+        self.backup_changes(target, view).await
     }
     async fn remove_target(
         &self,
         target: &WorkspaceTarget,
         view: &WorkspaceInspection,
         policy: BranchCleanup,
-        removed: &mut bool,
-        branch_deleted: &mut bool,
+        result: &mut Removal,
     ) -> Result<(), AppError> {
         if !target.owned {
             return Ok(());
         }
+        result.backup_ref = self
+            .backup_changes(target, view)
+            .await
+            .map_err(|error| invalid(format!("workspace backup failed: {error}")))?;
         let owned_path = self.base_dir.join(bucket(target.mode)).join(&target.id);
+        let relocated = if view.exists && !view.unfinished && !view.locked {
+            // A worktree-local fsmonitor may keep directory handles open.
+            let _ = self
+                .git_with(
+                    &owned_path,
+                    &["fsmonitor--daemon", "stop"],
+                    &tokio_util::sync::CancellationToken::new(),
+                    GitOptions::limited(Duration::from_secs(1)),
+                )
+                .await;
+            self.trash
+                .as_ref()
+                .and_then(|trash| trash.relocate(&target.id, &owned_path).ok())
+        } else {
+            None
+        };
         match target.mode {
             WorkspaceMode::Shared => return Ok(()),
             WorkspaceMode::TempClone if view.exists => {
-                tokio::fs::remove_dir_all(&owned_path).await?;
-                *removed = true;
+                if relocated.is_none() {
+                    tokio::fs::remove_dir_all(&owned_path).await?;
+                }
+                result.removed = true;
             }
             WorkspaceMode::GitWorktree => {
                 if view.registered {
@@ -529,6 +625,9 @@ impl WorkspaceInventory for GitWorkspaceManager {
                         // An interrupted Git checkout can leave the registration and a
                         // partial directory, without even the .git pointer Git validates.
                         if !view.unfinished {
+                            if let Some(trash) = &relocated {
+                                std::fs::rename(trash, &owned_path)?;
+                            }
                             return Err(error);
                         }
                         if directory(&owned_path)? {
@@ -536,12 +635,25 @@ impl WorkspaceInventory for GitWorkspaceManager {
                         }
                         self.run_git(&target.repo, &args).await?;
                     }
-                    *removed = true;
+                    result.removed = true;
                 }
                 // A failed checkout may be left without a Git registration.
                 if directory(&owned_path)? {
                     tokio::fs::remove_dir_all(&owned_path).await?;
-                    *removed = true;
+                    result.removed = true;
+                }
+                // A repository-wide prune can also remove other applications' entries.
+                // Run it only when the targeted removal left no unrelated candidates.
+                let candidates = self
+                    .git_output(
+                        &target.repo,
+                        &["worktree", "prune", "--dry-run", "--expire", "now"],
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await?;
+                if candidates.stdout.is_empty() && candidates.stderr.is_empty() {
+                    self.run_git(&target.repo, &["worktree", "prune", "--expire", "now"])
+                        .await?;
                 }
                 if (view.deletes_branch()
                     || policy == BranchCleanup::Discard && !view.branch_elsewhere)
@@ -560,23 +672,13 @@ impl WorkspaceInventory for GitWorkspaceManager {
                         &["update-ref", "-d", &format!("refs/heads/{branch}"), old],
                     )
                     .await?;
-                    *branch_deleted = true;
-                }
-                // A repository-wide prune can also remove other applications' entries.
-                // Run it only when the targeted removal left no unrelated candidates.
-                let candidates = self
-                    .git_output(
-                        &target.repo,
-                        &["worktree", "prune", "--dry-run", "--expire", "now"],
-                        &tokio_util::sync::CancellationToken::new(),
-                    )
-                    .await?;
-                if candidates.stdout.is_empty() && candidates.stderr.is_empty() {
-                    self.run_git(&target.repo, &["worktree", "prune", "--expire", "now"])
-                        .await?;
+                    result.branch_deleted = true;
                 }
             }
             _ => {}
+        }
+        if relocated.is_some() {
+            self.trash_pending(true);
         }
         self.forget_owner(&target.id)
     }
