@@ -54,6 +54,15 @@ json_model!(AgentStatus, AgentStatusDto, serialize, deserialize);
 
 #[serde_as]
 #[derive(Serialize, Deserialize)]
+#[serde(remote = "ModelSelection")]
+struct ModelSelectionDto {
+    model: Option<String>,
+    effort: Option<String>,
+}
+json_model!(ModelSelection, ModelSelectionDto, serialize, deserialize);
+
+#[serde_as]
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "AgentInfo")]
 pub(crate) struct AgentInfoDto {
     #[serde_as(as = "JsonModel")]
@@ -72,6 +81,9 @@ pub(crate) struct AgentInfoDto {
     cwd: PathBuf,
     worktree_branch: Option<String>,
     acp_session_id: Option<String>,
+    #[serde(flatten)]
+    #[serde_as(as = "JsonModel")]
+    selection: ModelSelection,
     created_at_epoch_ms: i64,
 }
 json_model!(AgentInfo, AgentInfoDto, serialize, deserialize);

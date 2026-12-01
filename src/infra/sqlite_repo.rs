@@ -397,6 +397,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp/worktree/builder-1"),
                 worktree_branch: Some("acpee/builder-1".into()),
                 acp_session_id: Some("sess_1".into()),
+                selection: Default::default(),
                 created_at_epoch_ms: 1000,
             },
             AgentStatus::RunningTurn,

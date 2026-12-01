@@ -152,6 +152,7 @@ impl WorkspaceService {
             cwd: provisioned.cwd.clone(),
             worktree_branch: provisioned.worktree_branch.clone(),
             acp_session_id: None,
+            selection: Default::default(),
             created_at_epoch_ms: now_epoch_ms(),
         };
         let sink: Arc<dyn RuntimeEventSink> = self.callbacks.clone();

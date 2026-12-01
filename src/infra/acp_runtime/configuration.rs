@@ -150,7 +150,7 @@ impl StdioAcpSession {
         Ok(Some(value))
     }
 
-    async fn configure_session(
+    pub(super) async fn configure_session(
         &self,
         session: &SessionId,
         id: &str,
@@ -161,10 +161,14 @@ impl StdioAcpSession {
             id.to_owned(),
             SessionConfigOptionValue::from(value),
         );
-        let response = self
-            .handshake_request("session/set_config_option", &request)
-            .await
-            .map_err(|e| AppError::Runtime(format!("setting {id} to {value:?}: {e}")))?;
+        let model_override = (id == self.output.model_selector()).then(|| value.to_owned());
+        let response = tokio::time::timeout(
+            super::ACP_HANDSHAKE_TIMEOUT,
+            self.send_rpc("session/set_config_option", &request, model_override),
+        )
+        .await
+        .map_err(|_| AppError::Runtime("ACP `session/set_config_option` timed out".into()))?
+        .map_err(|e| AppError::Runtime(format!("setting {id} to {value:?}: {e}")))?;
         // Some older workers acknowledge the write without returning a selector list.
         if response.get("configOptions").is_none() {
             return Ok(vec![]);

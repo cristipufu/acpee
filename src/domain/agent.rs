@@ -119,6 +119,13 @@ pub struct WorkerProcess {
     pub birth: String,
 }
 
+/// Model and reasoning effort in effect for an ACP worker. Harnesses may expose either selector.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// Persistent metadata describing a managed ACP worker session.
 #[derive(Debug, Clone)]
 pub struct AgentInfo {
@@ -133,6 +140,7 @@ pub struct AgentInfo {
     pub cwd: PathBuf,
     pub worktree_branch: Option<String>,
     pub acp_session_id: Option<String>,
+    pub selection: ModelSelection,
     pub created_at_epoch_ms: i64,
 }
 

@@ -145,11 +145,13 @@ Use a returned choice value or its unique display name. Omit either field to kee
 
 | Goal | Tool or setting |
 | --- | --- |
-| See the group | `acpee status` or `GET /v1/status` shows recent activity, current tools, plans, pending interrupts, and task previews. |
+| See the group | `acpee status` or `GET /v1/status` shows each agent’s active `model` and `effort`, recent activity, current tool, plan, and pending interrupt. |
 | Inspect one worker | `inspect_agent` returns full prompts, transcript, recent stderr, findings, and changed filenames. |
 | Wait for progress | `await_events` waits for the next transition, even when idle. Pass the last `seq` as `since_seq` to wait for a newer event. |
 | Wait for input or completion | `wake_on: "interrupt_or_all_done"` returns immediately for a pending interrupt or a group that has finished. |
 | Update a live UI | `wake_on: "any_activity"` includes transcript and plan updates, coalesced over 100 ms. |
+
+Each record in `agents[]` includes the harness’s current model and effort values. Either field can be `null` when unknown. Model switches and harness configuration updates refresh the card, and the last known selection survives daemon restarts.
 
 ### Permissions and daemon state
 

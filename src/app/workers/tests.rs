@@ -63,6 +63,7 @@ async fn start_worker(
         cwd: dir.into(),
         worktree_branch: None,
         acp_session_id: None,
+        selection: Default::default(),
         created_at_epoch_ms: now_epoch_ms(),
     };
     registry.record_spawning(&info)?;

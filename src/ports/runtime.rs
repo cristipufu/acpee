@@ -1,4 +1,4 @@
-use crate::domain::agent::{TranscriptEntry, WorkerProcess};
+use crate::domain::agent::{ModelSelection, TranscriptEntry, WorkerProcess};
 use crate::domain::ids::{AgentId, WorkerToken};
 use crate::domain::interrupt::PermissionChoice;
 use crate::ports::error::AppError;
@@ -55,6 +55,8 @@ pub trait RuntimeEventSink: Send + Sync {
     fn on_process_started(&self, agent: &AgentId, process: &WorkerProcess) -> Result<(), AppError>;
     fn on_process_reaped(&self, agent: &AgentId) -> Result<(), AppError>;
 
+    fn on_selection_changed(&self, agent: &AgentId, selection: &ModelSelection);
+
     fn on_transcript_entry(&self, agent_id: &AgentId, entry: TranscriptEntry);
 
     fn on_tool_updated(&self, agent: &AgentId, tool_id: &str, title: Option<&str>, finished: bool);
@@ -81,6 +83,10 @@ pub trait WorkerSession: Send + Sync {
     }
 
     fn acp_session_id(&self) -> &str;
+
+    fn model_selection(&self) -> ModelSelection {
+        ModelSelection::default()
+    }
 
     async fn prompt(&self, prompt_text: String) -> Result<PromptTurnResult, AppError>;
 

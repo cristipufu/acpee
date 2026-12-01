@@ -1,6 +1,8 @@
 mod configuration;
+mod observed;
+use observed::SessionOutput;
 mod settings;
-use crate::domain::agent::{TranscriptEntry, TranscriptKind};
+use crate::domain::agent::{ModelSelection, TranscriptEntry, TranscriptKind};
 use crate::domain::ids::AgentId;
 use crate::domain::interrupt::{PermissionChoice, PermissionChoiceKind};
 use crate::infra::process_group::{SupervisedProcess, read_bounded_line};
@@ -18,8 +20,8 @@ use agent_client_protocol_schema::v1::{
     Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
     McpServerStdio, NewSessionRequest, NewSessionResponse, PermissionOptionKind, PromptRequest,
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionConfigOptionValue, SessionId, SessionModeId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
+    SelectedPermissionOutcome, SessionId, SessionModeId, SessionNotification, SessionUpdate,
+    SystemPrompt,
 };
 use async_trait::async_trait;
 pub(super) use configuration::discover_profile_options;
@@ -112,7 +114,12 @@ fn configure_worker_environment(cmd: &mut Command, profile: &str) {
     }
 }
 
-type PendingRpcMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
+struct PendingRpc {
+    method: &'static str,
+    model_override: Option<String>,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+type PendingRpcMap = Arc<Mutex<HashMap<i64, PendingRpc>>>;
 
 /// RAII guard removing a pending JSON-RPC `oneshot::Sender` if the awaiting future is dropped/cancelled.
 struct PendingRpcGuard {
@@ -190,7 +197,7 @@ pub struct StdioAcpSession {
     stdin: Arc<AsyncMutex<ChildStdin>>,
     next_id: AtomicI64,
     pending_rpcs: PendingRpcMap,
-    turn_text_accumulator: Arc<Mutex<String>>,
+    output: Arc<SessionOutput>,
     turn_cancel_tx: watch::Sender<u64>,
     process: SupervisedProcess,
     stderr: super::stderr_tail::StderrTail,
@@ -243,12 +250,12 @@ impl StdioAcpSession {
         let (closed_tx, closed) = watch::channel(false);
         let stdin = Arc::new(AsyncMutex::new(spawned.stdin));
         let pending_rpcs: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
-        let turn_text_accumulator = Arc::new(Mutex::new(String::new()));
+        let output = Arc::new(SessionOutput::default());
         let (turn_cancel_tx, turn_cancel_rx) = watch::channel(0u64);
 
         let reader_stdin = Arc::clone(&stdin);
         let reader_pending = Arc::clone(&pending_rpcs);
-        let reader_accum = Arc::clone(&turn_text_accumulator);
+        let reader_output = output.clone();
         let owner = sink.as_ref().map(Arc::downgrade);
         let agent_id_for_reader = agent_id.clone();
 
@@ -266,7 +273,7 @@ impl StdioAcpSession {
                             &agent_id_for_reader,
                             &reader_stdin,
                             &reader_pending,
-                            &reader_accum,
+                            &reader_output,
                             sink.as_ref(),
                             turn_cancel_rx.clone(),
                         );
@@ -286,7 +293,9 @@ impl StdioAcpSession {
                 .map(|(_, tx)| tx)
                 .collect();
             for tx in drained {
-                let _ = tx.send(Err("ACP worker process closed stdout".into()));
+                let _ = tx
+                    .reply
+                    .send(Err("ACP worker process closed stdout".into()));
             }
             if let Some(sink) = sink {
                 sink.on_worker_exited(&agent_id_for_reader, exit_reason);
@@ -300,7 +309,7 @@ impl StdioAcpSession {
             stdin,
             next_id: AtomicI64::new(1),
             pending_rpcs,
-            turn_text_accumulator,
+            output,
             turn_cancel_tx,
             process: spawned.process,
             stderr,
@@ -406,7 +415,7 @@ impl StdioAcpSession {
 
     async fn handshake_request<P: Serialize>(
         &self,
-        method: &str,
+        method: &'static str,
         params: &P,
     ) -> Result<Value, AppError> {
         tokio::time::timeout(ACP_HANDSHAKE_TIMEOUT, self.send_request(method, params))
@@ -416,12 +425,28 @@ impl StdioAcpSession {
 
     async fn send_request<P: Serialize>(
         &self,
-        method: &str,
+        method: &'static str,
         params: &P,
+    ) -> Result<Value, AppError> {
+        self.send_rpc(method, params, None).await
+    }
+
+    async fn send_rpc<P: Serialize>(
+        &self,
+        method: &'static str,
+        params: &P,
+        model_override: Option<String>,
     ) -> Result<Value, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        lock_unpoisoned(&self.pending_rpcs).insert(id, tx);
+        lock_unpoisoned(&self.pending_rpcs).insert(
+            id,
+            PendingRpc {
+                method,
+                model_override,
+                reply: tx,
+            },
+        );
         let _guard = PendingRpcGuard {
             id,
             map: Arc::clone(&self.pending_rpcs),
@@ -445,7 +470,7 @@ impl StdioAcpSession {
 
     async fn send_notification<P: Serialize>(
         &self,
-        method: &str,
+        method: &'static str,
         params: &P,
     ) -> Result<(), AppError> {
         let frame = OutboundJsonRpcNotification {
@@ -480,7 +505,7 @@ fn handle_inbound_line(
     agent_id: &AgentId,
     stdin: &Arc<AsyncMutex<ChildStdin>>,
     pending_rpcs: &PendingRpcMap,
-    turn_text_accumulator: &Arc<Mutex<String>>,
+    output: &SessionOutput,
     sink: Option<&Arc<dyn RuntimeEventSink>>,
     mut cancel_rx: watch::Receiver<u64>,
 ) {
@@ -493,13 +518,22 @@ fn handle_inbound_line(
         // Response to an outbound request sent by `acpee`:
         (Some(id_val), None) => {
             if let Some(id_num) = id_val.as_i64()
-                && let Some(tx) = lock_unpoisoned(pending_rpcs).remove(&id_num)
+                && let Some(rpc) = { lock_unpoisoned(pending_rpcs).remove(&id_num) }
             {
-                if let Some(err) = frame.error {
-                    let _ = tx.send(Err(format!("({}) {}", err.code, err.message)));
-                } else {
-                    let _ = tx.send(Ok(frame.result.unwrap_or(Value::Null)));
-                }
+                let result = match frame.error {
+                    Some(err) => Err(format!("({}) {}", err.code, err.message)),
+                    None => {
+                        let value = frame.result.unwrap_or(Value::Null);
+                        if let Some(selected) =
+                            output.observe_reply(rpc.method, &value, rpc.model_override)
+                            && let Some(sink) = sink
+                        {
+                            sink.on_selection_changed(agent_id, &selected);
+                        }
+                        Ok(value)
+                    }
+                };
+                let _ = rpc.reply.send(result);
             }
         }
         // Notification from ACP worker (e.g. `session/update`):
@@ -509,7 +543,16 @@ fn handle_inbound_line(
                 && let Some(params) = frame.params
                 && let Ok(notif) = serde_json::from_value::<SessionNotification>(params)
             {
-                dispatch_session_update(agent_id, notif.update, turn_text_accumulator, sink);
+                match notif.update {
+                    SessionUpdate::ConfigOptionUpdate(update) => {
+                        if let Some(selected) =
+                            output.observe_update(&notif.session_id.0, &update.config_options)
+                        {
+                            sink.on_selection_changed(agent_id, &selected);
+                        }
+                    }
+                    update => dispatch_session_update(agent_id, update, &output.turn_text, sink),
+                }
             }
         }
         // Request from ACP worker to client (e.g. `session/request_permission`):
@@ -592,7 +635,7 @@ fn handle_inbound_line(
 fn dispatch_session_update(
     agent_id: &AgentId,
     update: SessionUpdate,
-    turn_text_accumulator: &Arc<Mutex<String>>,
+    turn_text_accumulator: &Mutex<String>,
     sink: &Arc<dyn RuntimeEventSink>,
 ) {
     let now_ms = now_epoch_ms();
@@ -776,6 +819,10 @@ impl WorkerSession for StdioAcpSession {
         *self.closed.borrow()
     }
 
+    fn model_selection(&self) -> ModelSelection {
+        self.output.selection()
+    }
+
     fn acp_session_id(&self) -> &str {
         &self.acp_session_id.0
     }
@@ -785,7 +832,7 @@ impl WorkerSession for StdioAcpSession {
     }
 
     async fn prompt(&self, prompt_text: String) -> Result<PromptTurnResult, AppError> {
-        lock_unpoisoned(&self.turn_text_accumulator).clear();
+        lock_unpoisoned(&self.output.turn_text).clear();
 
         let req = PromptRequest::new(
             self.acp_session_id.clone(),
@@ -811,7 +858,7 @@ impl WorkerSession for StdioAcpSession {
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| "end_turn".into());
 
-        let assistant_text = lock_unpoisoned(&self.turn_text_accumulator).clone();
+        let assistant_text = lock_unpoisoned(&self.output.turn_text).clone();
         Ok(PromptTurnResult {
             stop_reason,
             assistant_text,
@@ -845,12 +892,13 @@ impl WorkerSession for StdioAcpSession {
     }
 
     async fn set_config_option(&self, config_id: String, value: String) -> Result<(), AppError> {
-        let req = SetSessionConfigOptionRequest::new(
-            self.acp_session_id.clone(),
-            config_id,
-            SessionConfigOptionValue::from(value.as_str()),
-        );
-        let _ = self.send_request("session/set_config_option", &req).await?;
+        let id = if config_id == "model" {
+            self.output.model_selector()
+        } else {
+            config_id
+        };
+        self.configure_session(&self.acp_session_id, &id, &value)
+            .await?;
         Ok(())
     }
 

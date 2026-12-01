@@ -85,6 +85,15 @@ async fn wait(client: &mut McpClient) -> Result<Value> {
         .await
 }
 
+fn agent_card<'a>(snapshot: &'a Value, agent: &Value) -> Result<&'a Value> {
+    snapshot["agents"]
+        .as_array()
+        .context("missing agents")?
+        .iter()
+        .find(|card| card["id"] == *agent)
+        .context("missing agent card")
+}
+
 async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path) -> Result<Value> {
     let item = json!({"name":"builder","profile":"grok","role":"builder","workspace_mode":"shared","repo_root":repo});
     let mut broken = item.clone();
@@ -105,6 +114,17 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
         "{error}"
     );
 
+    let status = fetch_daemon_status(&fixture.state()).await?;
+    let card = agent_card(&status, &id)?;
+    ensure!(card.get("model") == Some(&Value::Null) && card.get("effort") == Some(&Value::Null));
+    client
+        .call(
+            "steer_or_cancel",
+            json!({"agent_id":id,"op":"switch_model","value":"legacy-test"}),
+        )
+        .await?;
+    let rejected = client.request("tools/call", json!({"name":"steer_or_cancel","arguments":{"agent_id":id,"op":"switch_model","value":"rejected"}})).await?;
+    ensure!(rejected["isError"] == true);
     client
         .call(
             "dispatch_prompts",
@@ -112,6 +132,7 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
         )
         .await?;
     let snapshot = wait(client).await?;
+    ensure!(agent_card(&snapshot, &id)?["model"] == "legacy-test");
     let permission = &snapshot["pending_interrupts"][0];
     ensure!(
         permission["kind"]["command_line"] == "cargo test",
@@ -443,9 +464,13 @@ async fn daemon_wire() -> Result<()> {
         snapshot["agents"][0]["id"] == id && snapshot["agents"][0]["status"] == "failed",
         "{snapshot}"
     );
+    ensure!(
+        agent_card(&snapshot, &id)?["model"] == "legacy-test",
+        "lost stored selection on restart"
+    );
     let mut coordinator = fixture.coordinator()?;
     let builder = json!({"name":"Opus builder","profile":"claude","role":"builder",
-        "workspace_mode":"shared","repo_root":repo,"model":"opus-test","effort":"xhigh"});
+        "workspace_mode":"shared","repo_root":repo,"model":"Opus 5.5","effort":"xhigh"});
     let mut unsupported = builder.clone();
     unsupported["model"] = json!("default");
     let mut ignored = builder.clone();
@@ -459,7 +484,7 @@ async fn daemon_wire() -> Result<()> {
     let result = coordinator
         .call(
             "spawn_agents",
-            json!({"agents":[builder,unsupported,ignored,unadvertised]}),
+            json!({"agents":[builder,unsupported,ignored,unadvertised,{"name":"defaults","profile":"claude","role":"advisor","repo_root":repo}]}),
         )
         .await?;
     let agent = result[0]["agent_id"]
@@ -483,6 +508,11 @@ async fn daemon_wire() -> Result<()> {
             .is_some_and(|e| e.contains("does not advertise an effort selector")),
         "{result}"
     );
+    let status = fetch_daemon_status(&fixture.state()).await?;
+    let defaults = agent_card(&status, &result[4]["agent_id"])?;
+    ensure!(defaults["model"] == "default" && defaults["effort"] == "high");
+    let card = agent_card(&status, &result[0]["agent_id"])?;
+    ensure!(card["model"] == "opus-test" && card["effort"] == "xhigh");
     let turns = coordinator
         .call(
             "dispatch_prompts",
@@ -491,6 +521,23 @@ async fn daemon_wire() -> Result<()> {
         )
         .await?;
     ensure!(turns[0]["status"] == "completed", "{turns}");
+    coordinator
+        .call(
+            "steer_or_cancel",
+            json!({"agent_id":agent,"op":"switch_model","value":"default"}),
+        )
+        .await?;
+    let inspected = coordinator
+        .call(
+            "inspect_agent",
+            json!({"agent_id":agent,"include_files":false}),
+        )
+        .await?;
+    ensure!(inspected["agent"]["model"] == "default" && inspected["agent"]["effort"] == "high");
+    coordinator.call("dispatch_prompts", json!({"items":[{"agent_id":agent,"prompt":"update selection"}],"wait_mode":"until_interrupt_or_done"})).await?;
+    let status = fetch_daemon_status(&fixture.state()).await?;
+    let updated = agent_card(&status, &result[0]["agent_id"])?;
+    ensure!(updated["model"] == "opus-test" && updated["effort"] == "xhigh");
     coordinator.child.kill().await?;
     restarted.kill().await?;
     Ok(())

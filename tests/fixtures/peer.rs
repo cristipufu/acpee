@@ -36,6 +36,10 @@ impl Peer {
 
     fn set_config(&mut self, params: &Value) -> Result<Value> {
         match (params["configId"].as_str(), params["value"].as_str()) {
+            (Some("engine"), Some("default")) => {
+                self.model = "default".into();
+                self.effort = "high".into();
+            }
             (Some("engine"), Some("opus-test")) => self.model = "opus-test".into(),
             (Some("budget"), Some("xhigh")) if self.model == "opus-test" => {
                 self.effort = "xhigh".into()
@@ -182,6 +186,14 @@ impl Peer {
                     "incorrect selection"
                 );
             }
+            "update selection" => {
+                self.model = "opus-test".into();
+                self.effort = "xhigh".into();
+                self.update(json!({"sessionUpdate":"config_option_update","configOptions":self.config_options()})).await?;
+                // A nested harness session shares this connection but owns its own settings.
+                self.emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"nested","update":{
+                    "sessionUpdate":"config_option_update","configOptions":[]}}})).await?;
+            }
             "cancel" => return self.await_cancellation().await,
             "progress" => {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -244,6 +256,9 @@ impl Peer {
                 }
                 Some("session/set_config_option") if self.claude => {
                     self.set_config(&frame["params"])?
+                }
+                Some("session/set_config_option") if frame["params"]["value"] == "legacy-test" => {
+                    json!({})
                 }
                 Some("session/set_config_option") => {
                     self.emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"unsupported fixture model"}})).await?;

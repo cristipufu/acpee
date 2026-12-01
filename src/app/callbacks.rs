@@ -1,5 +1,5 @@
 use super::workers::WorkerRegistry;
-use crate::domain::agent::TranscriptEntry;
+use crate::domain::agent::{ModelSelection, TranscriptEntry};
 use crate::domain::ids::AgentId;
 use crate::ports::error::AppError;
 use crate::ports::repository::StateRepository;
@@ -46,6 +46,14 @@ impl RuntimeEventSink for WorkerCallbacks {
             registry.release_attachment(agent);
         }
         Ok(())
+    }
+
+    fn on_selection_changed(&self, agent: &AgentId, selection: &ModelSelection) {
+        if let Some(registry) = self.registry.upgrade()
+            && let Err(error) = registry.update_selection(agent, selection)
+        {
+            tracing::error!(%agent, %error, "could not save worker model selection");
+        }
     }
 
     fn on_transcript_entry(&self, agent: &AgentId, entry: TranscriptEntry) {

@@ -8,7 +8,8 @@ use super::events::{EventClock, EventCursor};
 use super::reactor::{InterruptReactor, PendingInterruptTicket};
 use super::views::{AgentInspection, AwaitEventsSnapshot};
 use crate::domain::agent::{
-    AgentInfo, AgentRecord, AgentStatus, StructuredReport, TranscriptEntry, TranscriptKind,
+    AgentInfo, AgentRecord, AgentStatus, ModelSelection, StructuredReport, TranscriptEntry,
+    TranscriptKind,
 };
 use crate::domain::error::DomainError;
 use crate::domain::ids::{AgentId, GroupId, InterruptId, TaskId, WorkerToken};
@@ -163,11 +164,13 @@ impl WorkerRegistry {
         info.acp_session_id = Some(session.acp_session_id().to_owned());
         let mut record = AgentRecord::from_state(info.clone(), AgentStatus::Spawning);
         record.transition_to(AgentStatus::Idle)?;
-        let worker = LiveWorker::new(record, attachment, token, session);
+        let mut worker = LiveWorker::new(record, attachment, token, session);
         let id = worker.record.info.id.clone();
         let error = {
             let _lifecycle = self.lifecycle();
             let mut workers = self.workers();
+            // The reader can receive a new selection between the handshake and publication.
+            worker.record.info.selection = worker.session.model_selection();
             if worker.session.is_closed() {
                 AppError::Runtime(format!(
                     "worker exited after handshake: {}",
@@ -183,6 +186,26 @@ impl WorkerRegistry {
         };
         worker.session.shutdown().await?;
         Err(error)
+    }
+
+    pub(super) fn update_selection(
+        &self,
+        id: &AgentId,
+        selection: &ModelSelection,
+    ) -> Result<(), AppError> {
+        let _lifecycle = self.lifecycle();
+        let mut workers = self.workers();
+        if let Some(worker) = workers.get_mut(id)
+            && !worker.record.status().is_terminal()
+            && worker.record.info.selection != *selection
+        {
+            let mut next = worker.record.clone();
+            next.info.selection = selection.clone();
+            self.repo.upsert_agent(&next)?;
+            worker.record = next;
+            self.events.transition(id);
+        }
+        Ok(())
     }
 
     pub(super) fn begin_turn(
