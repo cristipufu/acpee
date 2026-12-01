@@ -2,12 +2,50 @@
 
 ## 0.3.0
 
-- Preview and remove a coordinator’s workers and owned workspaces with `teardown [--dry-run]`. Both live and offline runs return JSON and preserve branches with commits beyond the creation base.
-- Spawn in a caller-prepared directory with `workspace_path`. Status reports ownership. Adopted Git worktrees can merge and stay on disk.
-- Pin the flat agent fields consumed by Graveyard. For rolling pools, `await_events` accepts `interrupt_or_any_done`. Passing `since_seq` sends full outcomes for newly settled tasks and four-field summaries for older ones.
+### Preview what closing a coordinator will remove
+
+Run `acpee --state-dir <dir> teardown --dry-run` to see how many files have uncommitted changes in each workspace, how many commits each branch has gained since creation, and which worktrees, clones, and branches acpee would remove.
+
+Run the same command without `--dry-run` to stop the workers and remove their owned workspaces, including uncommitted edits. Branches with commits beyond their creation point are kept. Both commands return JSON. A partial failure identifies the affected entries and exits with code 1 so the caller can retry before deleting the state directory. Live teardown requires a 0.3.0 daemon. Older state directories can be cleaned up offline.
+
+### Bring an existing workspace
+
+`spawn_agents` accepts an absolute `workspace_path` for directories prepared by the caller. A builder can merge from an adopted Git worktree and keep the checkout and branch. Status exposes `workspace_owned`, and a second live builder on the same path is refused. Reviewers can still join the builder with `worktree_of`.
+
+### Refill a worker pool as soon as one task finishes
+
+Set `await_events.wake_on` to `interrupt_or_any_done` to wake for a finished, failed, or cancelled task, a pending interrupt, or a worker exit. Pass the previous `seq` as `since_seq` to receive each newly settled task’s full outcome once. Older tasks return just `id`, `agent_id`, `status`, and `outcome_chars`. Use `inspect_agent` to read a full outcome later.
+
+The flat status fields used by Graveyard are now a tested interface, including `current_tool_title`, `last_thought`, `last_assistant_line`, `pending_interrupt`, `model`, and `effort`.
 
 ## 0.2.3
 
-- Builders appear as `spawning` while queued. A batch provisions up to three workspaces concurrently and returns results in input order.
-- Worktree creation, clones and merges have a 300-second timeout. Set `ACPEE_GIT_SLOW_TIMEOUT_SECS` in the daemon environment to change it. Quick Git commands retain their 30-second limit.
-- Failed, timed-out and disconnected spawns reap the Git process tree and roll back their resources. On startup, acpee removes unreferenced worktrees with Git’s initializing lock and lists other orphan paths in `status.orphans`.
+Large builder batches now show progress in `acpee status` while Git checks out their worktrees.
+
+- Every queued builder appears as `spawning` before checkout. Each batch provisions up to three workspaces concurrently and returns successes and failures in input order.
+- Worktree creation, clones, and merges get **300 seconds** by default. Override this with `ACPEE_GIT_SLOW_TIMEOUT_SECS` in the daemon environment. Quick Git queries keep their 30-second limit.
+- A failed checkout, timeout, or disconnected spawn client now triggers cleanup of the Git process tree, partial checkout, branch, registration, and agent record.
+- On startup, the daemon removes unreferenced worktrees that Git still marks as initializing. Other orphan paths appear in the top-level `orphans` array in status for inspection.
+
+## 0.2.2
+
+Homebrew now installs the Codex and Claude ACP adapters alongside acpee. Workers use the Codex or Claude Code CLI already installed on your machine, so you can update either CLI independently.
+
+- `acpee profiles` shows which CLI each bundled adapter will launch. Set `CODEX_PATH` or `CLAUDE_CODE_EXECUTABLE` in the daemon environment to select a specific executable when a shim shadows it on `PATH`.
+- Standalone installations report a missing adapter and how to install it. The adapter packages are `@agentclientprotocol/codex-acp` and `@agentclientprotocol/claude-agent-acp`.
+- The README includes a project-level `.mcp.json` example for using Claude Code as the coordinator.
+
+## 0.2.1
+
+`acpee status` and `GET /v1/status` expose the active `model` and reasoning `effort` on each agent. These fields follow harness configuration changes and model switches. Unknown values appear as `null`, and the daemon retains the last known selection across restarts.
+
+## 0.2.0
+
+Coordinators can select a model and reasoning effort for each worker before its first turn.
+
+- Call `list_profiles` with a profile to discover its models. Add a model to discover its supported effort levels. The same choices are available through `acpee profiles <profile> [--model <model>]`.
+- Pass `model` and `effort` on a `spawn_agents` entry. Omit either to use the harness default. An unsupported combination returns an error for that worker.
+
+## 0.1.1
+
+Fixed a worker startup race on Linux and macOS. acpee now waits for the process-group leader to install its shutdown handler before launching the harness. This keeps the leader available to reap descendants even when the worker exits immediately. If the leader fails to signal readiness within five seconds, the spawn reports an error.

@@ -65,6 +65,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read release notes from the tagged changelog
+        run: |
+          set -euo pipefail
+          python3 scripts/release-notes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          printf '\n[Full changelog](%s/%s/blob/%s/CHANGELOG.md)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/notes.md"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -76,19 +85,6 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum *.tar.gz *.zip > SHA256SUMS
-          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          acpee lets a coordinator use MCP to start coding agents over ACP, give them git worktrees, answer their questions, and merge their work.
-
-          Install with Homebrew:
-
-          ```sh
-          brew install cristipufu/tap/acpee
-          ```
-
-          Homebrew includes the Codex and Claude ACP bridges. They launch the CLIs installed on your machine.
-
-          Standalone binaries for macOS, Linux, and Windows are attached below. Download the archive for your architecture and verify it against `SHA256SUMS`. Run `acpee profiles` to see which harnesses are available, or attach `acpee stdio` to your coordinator.
-          NOTES
           gh release create "$GITHUB_REF_NAME" ./*.tar.gz ./*.zip SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "acpee $GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+            --notes-file "$RUNNER_TEMP/notes.md"

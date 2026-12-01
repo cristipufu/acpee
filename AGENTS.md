@@ -1,6 +1,7 @@
 # Working on acpee
 
 - `acpee` is written in Rust (edition 2024). Commit `Cargo.lock` whenever dependencies change. End users must not need Python, Node, or a separate runtime for the `acpee` binary itself.
+- With each version bump, add a `## <version>` section to `CHANGELOG.md`. Run `python3 scripts/release-notes.py` from the repository root to preview the notes that CI will publish for that version.
 - Compiler and Clippy guardrails (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, and `unsafe_code` are all `deny` at crate level):
   - `cargo fmt --all -- --check`
   - `cargo clippy --all-targets -- -D warnings`

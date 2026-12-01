@@ -18,6 +18,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check release notes for the Cargo version
+        run: python3 scripts/release-notes.py
 
   matrix:
     name: clippy, test & release (${{ matrix.os }})
