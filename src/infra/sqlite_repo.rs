@@ -34,6 +34,44 @@ impl SqliteStateRepository {
         Ok(repo)
     }
 
+    pub(crate) fn read_snapshot(path: &Path) -> Result<Self, AppError> {
+        use rusqlite::OpenFlags;
+        let storage = |e: rusqlite::Error| AppError::Storage(e.to_string());
+        // The daemon lease excludes writers. With an existing WAL, SQLite's
+        // exclusive reader builds the WAL index in heap memory. Without one,
+        // immutable mode prevents SQLite from creating an empty WAL/SHM pair.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = if path.with_file_name("acpee.db-wal").try_exists()? {
+            let vfs = if cfg!(windows) {
+                "win32-none"
+            } else {
+                "unix-none"
+            };
+            let conn = Connection::open_with_flags_and_vfs(path, flags, vfs).map_err(storage)?;
+            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
+                .map_err(storage)?;
+            conn
+        } else {
+            let path = path
+                .to_str()
+                .ok_or_else(|| AppError::Storage("non-UTF8 database path".into()))?;
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
+            let escaped = path
+                .replace('%', "%25")
+                .replace('?', "%3f")
+                .replace('#', "%23");
+            Connection::open_with_flags(
+                format!("file:{escaped}?immutable=1"),
+                flags | OpenFlags::SQLITE_OPEN_URI,
+            )
+            .map_err(storage)?
+        };
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         match self.conn.lock() {
             Ok(guard) => guard,
@@ -288,12 +326,16 @@ impl StateRepository for SqliteStateRepository {
         Ok(out)
     }
 
-    fn list_task_summaries(&self) -> Result<Vec<TaskSummary>, AppError> {
+    fn list_task_summaries(&self, since_seq: Option<u64>) -> Result<Vec<TaskSummary>, AppError> {
         self.query_records(
-            "SELECT json_set(json_remove(record_json, '$.prompt'), '$.prompt_preview',
-              substr(json_extract(record_json, '$.prompt'), 1, ?1))
-             FROM tasks ORDER BY updated_at_ms DESC",
-            params![PROMPT_PREVIEW_CHARS],
+            "SELECT CASE WHEN ?2 IS NOT NULL AND status IN ('completed','cancelled','failed')
+                    AND coalesce(json_extract(record_json, '$.settled_seq'), 0) <= ?2
+                THEN json_object('id', id, 'agent_id', agent_id, 'status', status,
+                    'outcome_chars', coalesce(length(json_extract(record_json, '$.outcome')),0))
+                ELSE json_set(json_remove(record_json, '$.prompt', '$.settled_seq'), '$.prompt_preview',
+                    substr(json_extract(record_json, '$.prompt'), 1, ?1))
+                END FROM tasks ORDER BY updated_at_ms DESC",
+            params![PROMPT_PREVIEW_CHARS, since_seq.map(|s| i64::try_from(s).unwrap_or(i64::MAX))],
         )
     }
 
@@ -357,6 +399,7 @@ impl StateRepository for SqliteStateRepository {
                 task.error_message =
                     Some("daemon restarted while task was in progress; worktree preserved".into());
                 task.updated_at_epoch_ms = now_epoch_ms;
+                task.settled_seq = Some(now_epoch_ms.max(0) as u64 * 1000);
                 self.upsert_task(&task)?;
             }
         }
@@ -400,6 +443,8 @@ mod tests {
                 group_id: None,
                 worktree_of: None,
                 workspace_mode: WorkspaceMode::GitWorktree,
+                workspace_owned: true,
+                workspace_base: None,
                 repo_root: PathBuf::from("/tmp/repo"),
                 cwd: PathBuf::from("/tmp/worktree/builder-1"),
                 worktree_branch: Some("acpee/builder-1".into()),

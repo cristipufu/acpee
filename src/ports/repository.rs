@@ -26,7 +26,7 @@ pub trait StateRepository: Send + Sync {
     fn get_task(&self, id: &TaskId) -> Result<Option<TaskRecord>, AppError>;
     fn list_tasks(&self) -> Result<Vec<TaskRecord>, AppError>;
 
-    fn list_task_summaries(&self) -> Result<Vec<TaskSummary>, AppError>;
+    fn list_task_summaries(&self, since_seq: Option<u64>) -> Result<Vec<TaskSummary>, AppError>;
     fn agent_tasks(&self, agent: &AgentId) -> Result<Vec<TaskRecord>, AppError>;
 
     fn upsert_interrupt(&self, record: &InterruptRecord) -> Result<(), AppError>;

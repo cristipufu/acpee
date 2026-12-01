@@ -14,6 +14,8 @@ use crate::ports::workspace::{
 use std::sync::Arc;
 
 pub struct WorkspaceService {
+    pub(super) gate: Arc<tokio::sync::RwLock<()>>,
+    pub(super) closing: tokio_util::sync::CancellationToken,
     pub(super) access: super::workspace_access::WorkspaceAccess,
     pub(super) config: OrchestratorConfig,
     pub(super) runtime: Arc<dyn AgentRuntime>,
@@ -49,6 +51,11 @@ impl WorkspaceService {
         sender: tokio::sync::oneshot::Sender<Result<Vec<SpawnResult>, AppError>>,
         cancel: tokio_util::sync::CancellationToken,
     ) {
+        let _lease = self.gate.read().await;
+        if self.closing.is_cancelled() {
+            let _ = sender.send(Err(AppError::Runtime("daemon is tearing down".into())));
+            return;
+        }
         const PARALLEL_SPAWNS: usize = 3;
         let mut results = Vec::with_capacity(requests.len());
         let mut waiting = Vec::new();
@@ -120,12 +127,24 @@ impl WorkspaceService {
         }
     }
 
+    pub(crate) async fn teardown_lease(
+        &self,
+        dry_run: bool,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        if !dry_run {
+            self.closing.cancel();
+        }
+        self.gate.clone().write_owned().await
+    }
+
     async fn rollback_spawn(&self, id: &AgentId) -> Result<(), AppError> {
         let info = self.registry.agent(id)?.info;
         self.registry.kill(id).await?;
         self.workspaces
             .rollback(&ProvisionedWorkspace {
                 mode: info.workspace_mode,
+                owned: info.workspace_owned,
+                base: info.workspace_base,
                 repo_root: info.repo_root,
                 cwd: info.cwd,
                 worktree_branch: info.worktree_branch,
@@ -136,7 +155,14 @@ impl WorkspaceService {
 
     fn reserve(&self, req: &SpawnAgentRequest) -> Result<AgentInfo, AppError> {
         let id = AgentId::generate();
-        let (mode, repo, cwd, branch) = if let Some(builder) = &req.worktree_of {
+        let (mode, repo, cwd, branch) = if let Some(path) = &req.workspace_path {
+            if req.workspace_mode.is_some() || req.worktree_of.is_some() {
+                return Err(DomainError::InvalidInput("workspace_path already selects a workspace; omit workspace_mode and worktree_of".into()).into());
+            }
+            let cwd = self.workspaces.existing_directory(path)?;
+            let repo = req.repo_root.clone().unwrap_or_else(|| cwd.clone());
+            (WorkspaceMode::Shared, repo, cwd, None)
+        } else if let Some(builder) = &req.worktree_of {
             let b = self.registry.agent(builder)?.info;
             (WorkspaceMode::Shared, b.repo_root, b.cwd, b.worktree_branch)
         } else {
@@ -165,6 +191,8 @@ impl WorkspaceService {
             role: req.role,
             group_id: req.group_id.clone(),
             workspace_mode: mode,
+            workspace_owned: mode != WorkspaceMode::Shared,
+            workspace_base: None,
             worktree_of: req.worktree_of.clone(),
             repo_root: repo,
             cwd,
@@ -179,7 +207,7 @@ impl WorkspaceService {
 
     async fn prepare_workspace(
         &self,
-        agent: &AgentId,
+        info: &AgentInfo,
         req: &SpawnAgentRequest,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<
@@ -189,6 +217,13 @@ impl WorkspaceService {
         ),
         AppError,
     > {
+        let agent = &info.id;
+        if req.workspace_path.is_some() {
+            return Ok((
+                self.workspaces.adopt(&info.repo_root, &info.cwd).await?,
+                None,
+            ));
+        }
         if let Some(builder_id) = &req.worktree_of {
             if req.repo_root.is_some() || req.workspace_mode.is_some() {
                 return Err(DomainError::InvalidInput(
@@ -213,6 +248,7 @@ impl WorkspaceService {
                 .provision(&builder.info.cwd, agent, WorkspaceMode::Shared)
                 .await?;
             workspace.repo_root = builder.info.repo_root;
+            workspace.base = builder.info.workspace_base;
             workspace.worktree_branch = builder.info.worktree_branch;
             return Ok((workspace, Some(attachment)));
         }
@@ -252,7 +288,7 @@ impl WorkspaceService {
             .ok_or_else(|| DomainError::ProfileNotFound(req.profile.clone()))?;
 
         let agent_id = info.id.clone();
-        let (provisioned, attachment) = self.prepare_workspace(&agent_id, &req, cancel).await?;
+        let (provisioned, attachment) = self.prepare_workspace(&info, &req, cancel).await?;
 
         let worker_token = WorkerToken::generate();
         let spec = SpawnSessionSpec {
@@ -270,6 +306,10 @@ impl WorkspaceService {
             },
         };
 
+        info.workspace_owned = provisioned.owned;
+        info.workspace_mode = provisioned.mode;
+        info.workspace_base = provisioned.base.clone();
+        info.worktree_branch = provisioned.worktree_branch.clone();
         info.cwd = provisioned.cwd.clone();
         info.repo_root = provisioned.repo_root.clone();
         let sink: Arc<dyn RuntimeEventSink> = self.callbacks.clone();
@@ -326,6 +366,10 @@ impl WorkspaceService {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError> {
+        let _lease = self.gate.read().await;
+        if self.closing.is_cancelled() {
+            return Err(AppError::Runtime("daemon is tearing down".into()));
+        }
         let record = self.registry.agent(agent_id)?;
         if record.status() == AgentStatus::Spawning {
             return Err(DomainError::AgentBusy(agent_id.clone()).into());
@@ -337,6 +381,8 @@ impl WorkspaceService {
         }
         let workspace = ProvisionedWorkspace {
             mode: record.info.workspace_mode,
+            owned: record.info.workspace_owned,
+            base: record.info.workspace_base,
             repo_root: record.info.repo_root,
             cwd: record.info.cwd,
             worktree_branch: record.info.worktree_branch,

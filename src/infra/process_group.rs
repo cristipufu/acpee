@@ -282,6 +282,14 @@ pub async fn reap_after_crash(
     Ok(())
 }
 
+pub(crate) struct OwnedProcessReaper;
+#[async_trait::async_trait]
+impl crate::ports::runtime::ProcessReaper for OwnedProcessReaper {
+    async fn reap(&self, process: &crate::domain::agent::WorkerProcess) -> Result<(), AppError> {
+        reap_after_crash(process).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -195,6 +195,23 @@ impl Peer {
                     "sessionUpdate":"config_option_update","configOptions":[]}}})).await?;
             }
             "cancel" => return self.await_cancellation().await,
+            "hold slot" => {
+                while let Some(line) = self.input.next_line().await? {
+                    let frame: Value = serde_json::from_str(&line)?;
+                    if frame["method"] == "session/cancel" {
+                        return Ok(json!({"stopReason":"cancelled"}));
+                    }
+                }
+                anyhow::bail!("session closed")
+            }
+            "pool progress" => {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                self.update(
+                    json!({"sessionUpdate":"tool_call","toolCallId":"build","title":"Compiling"}),
+                )
+                .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
             "progress" => {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 self.update(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Making progress"}})).await?;

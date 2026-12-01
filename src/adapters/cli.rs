@@ -30,6 +30,11 @@ pub enum Command {
     },
     /// Show running worker agents, active tasks, and pending interrupts from the daemon.
     Status,
+    /// Preview or tear down all acpee-owned workers and workspaces, emitting one JSON report.
+    Teardown {
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List configured ACP coding agent harness profiles and binary availability.
     Profiles {
         /// Inspect this harness for available models and reasoning efforts.
@@ -101,6 +106,9 @@ pub fn resolve_state_dir(override_dir: Option<PathBuf>) -> PathBuf {
 
 impl Cli {
     pub fn init_logging(&self) -> std::io::Result<()> {
+        if matches!(self.command, Command::Teardown { .. }) {
+            return Ok(());
+        }
         if let Command::Daemon {
             action: DaemonAction::Run {
                 background: true, ..
@@ -147,6 +155,15 @@ impl Cli {
                 }
                 result => result?,
             },
+            Command::Teardown { dry_run } => {
+                let report = super::teardown::execute(&state_dir, dry_run)
+                    .await
+                    .unwrap_or_else(crate::app::teardown::Report::failure);
+                println!("{}", serde_json::to_string(&crate::wire::encode(&report))?);
+                if report.failed() {
+                    std::process::exit(1);
+                }
+            }
             Command::Status => {
                 let status = fetch_daemon_status(&state_dir).await?;
                 println!("{}", serde_json::to_string_pretty(&status)?);

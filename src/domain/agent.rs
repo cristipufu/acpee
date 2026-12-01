@@ -136,6 +136,8 @@ pub struct AgentInfo {
     pub group_id: Option<GroupId>,
     pub worktree_of: Option<AgentId>,
     pub workspace_mode: WorkspaceMode,
+    pub workspace_owned: bool,
+    pub workspace_base: Option<String>,
     pub repo_root: PathBuf,
     pub cwd: PathBuf,
     pub worktree_branch: Option<String>,

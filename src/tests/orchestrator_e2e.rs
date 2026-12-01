@@ -215,6 +215,7 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
             name: name.into(),
             profile: profile.into(),
             role,
+            workspace_path: None,
             workspace_mode: None,
             repo_root: owner.is_none().then(|| repo_root.clone()),
             worktree_of: owner,
@@ -342,7 +343,9 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
     let status = svc
         .status
         .snapshot(Some(std::slice::from_ref(&reviewer_id)), None)?;
-    assert_eq!(status.tasks[0].prompt_preview, "Review this change");
+    assert!(
+        matches!(&status.tasks[0].detail, crate::domain::task::TaskDetail::Full {prompt_preview, ..} if prompt_preview == "Review this change")
+    );
     assert_eq!(
         svc.status
             .inspect_agent(&reviewer_id, 0, false)
@@ -401,6 +404,7 @@ async fn failed_acp_spawn_rolls_back_git_worktree_leaving_zero_leaks() -> Result
             name: "broken-builder".into(),
             profile: "codex".into(),
             role: RolePreset::Builder,
+            workspace_path: None,
             workspace_mode: Some(WorkspaceMode::GitWorktree),
             repo_root: Some(repo_root.clone()),
             worktree_of: None,

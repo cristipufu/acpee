@@ -2,6 +2,10 @@
 mod creation;
 #[path = "fixtures/peer.rs"]
 mod peer;
+#[path = "fixtures/rolling.rs"]
+mod rolling;
+#[path = "fixtures/teardown.rs"]
+mod teardown;
 #[path = "fixtures/wire.rs"]
 mod wire;
 
@@ -103,6 +107,7 @@ fn agent_card<'a>(snapshot: &'a Value, agent: &Value) -> Result<&'a Value> {
 async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path) -> Result<Value> {
     let item = json!({"name":"builder","profile":"grok","role":"builder","workspace_mode":"shared","repo_root":repo});
     let mut broken = item.clone();
+    broken["role"] = json!("advisor");
     broken["model"] = json!("unsupported");
     let results = client
         .call("spawn_agents", json!({"agents":[item,broken]}))
@@ -487,6 +492,9 @@ async fn daemon_wire() -> Result<()> {
         .as_object_mut()
         .context("expected builder object")?
         .remove("model");
+    for request in [&mut unsupported, &mut ignored, &mut unadvertised] {
+        request["role"] = json!("advisor");
+    }
     let result = coordinator
         .call(
             "spawn_agents",
@@ -562,6 +570,10 @@ async fn main() -> Result<()> {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
         _ => {
+            teardown::live().await?;
+            teardown::offline().await?;
+            teardown::adopted().await?;
+            rolling::exercise().await?;
             creation::exercise().await?;
             daemon_wire().await
         }

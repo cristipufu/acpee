@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct ProvisionedWorkspace {
     pub mode: WorkspaceMode,
+    pub owned: bool,
+    pub base: Option<String>,
     pub repo_root: PathBuf,
     pub cwd: PathBuf,
     pub worktree_branch: Option<String>,
@@ -29,10 +31,13 @@ pub struct WorkspaceMergeOutcome {
     pub committed_worktree_changes: bool,
     pub summary: String,
     pub cleaned_up: bool,
+    pub removes: &'static str,
 }
 
 #[async_trait]
 pub trait WorkspaceManager: Send + Sync {
+    fn existing_directory(&self, path: &Path) -> Result<PathBuf, AppError>;
+    async fn adopt(&self, repo: &Path, path: &Path) -> Result<ProvisionedWorkspace, AppError>;
     fn planned_cwd(&self, repo: &Path, id: &AgentId, mode: WorkspaceMode) -> PathBuf;
 
     async fn provision_cancellable(

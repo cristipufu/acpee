@@ -77,6 +77,10 @@ pub(crate) struct AgentInfoDto {
     worktree_of: Option<AgentId>,
     #[serde_as(as = "JsonModel")]
     workspace_mode: WorkspaceMode,
+    #[serde(default, getter = "encoded_ownership")]
+    workspace_owned: Option<bool>,
+    #[serde(default)]
+    workspace_base: Option<String>,
     repo_root: PathBuf,
     cwd: PathBuf,
     worktree_branch: Option<String>,
@@ -85,6 +89,32 @@ pub(crate) struct AgentInfoDto {
     #[serde_as(as = "JsonModel")]
     selection: ModelSelection,
     created_at_epoch_ms: i64,
+}
+fn encoded_ownership(info: &AgentInfo) -> Option<bool> {
+    Some(info.workspace_owned)
+}
+impl From<AgentInfoDto> for AgentInfo {
+    fn from(dto: AgentInfoDto) -> Self {
+        Self {
+            workspace_owned: dto.workspace_owned.unwrap_or(
+                dto.workspace_mode != WorkspaceMode::Shared && dto.worktree_of.is_none(),
+            ),
+            workspace_base: dto.workspace_base,
+            workspace_mode: dto.workspace_mode,
+            id: dto.id,
+            name: dto.name,
+            profile_id: dto.profile_id,
+            role: dto.role,
+            group_id: dto.group_id,
+            worktree_of: dto.worktree_of,
+            repo_root: dto.repo_root,
+            cwd: dto.cwd,
+            worktree_branch: dto.worktree_branch,
+            acp_session_id: dto.acp_session_id,
+            selection: dto.selection,
+            created_at_epoch_ms: dto.created_at_epoch_ms,
+        }
+    }
 }
 json_model!(AgentInfo, AgentInfoDto, serialize, deserialize);
 

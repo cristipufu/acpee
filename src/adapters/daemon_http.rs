@@ -1,6 +1,8 @@
+use super::teardown::Response as TeardownResponse;
 use crate::adapters::mcp_coordinator::CoordinatorMcpServer;
 use crate::adapters::mcp_worker::WorkerMcpServer;
 use crate::app::orchestrator::{OrchestratorConfig, OrchestratorService};
+use crate::app::teardown::{Report, Teardown};
 use crate::domain::ids::CoordinatorToken;
 use crate::infra::acp_runtime::StdioAcpRuntime;
 use crate::infra::git_worktree::GitWorkspaceManager;
@@ -11,7 +13,7 @@ use crate::ports::repository::StateRepository;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::StatusCode;
 use rmcp::task_manager::TaskManager;
@@ -45,10 +47,13 @@ struct DaemonHttpState {
     orchestrator: Arc<OrchestratorService>,
     bind: SocketAddr,
     orphans: Arc<Vec<PathBuf>>,
+    teardown: Teardown,
+    shutdown: CancellationToken,
 }
 
 fn build_http_router(
     orphans: Vec<PathBuf>,
+    teardown: Teardown,
     orchestrator: Arc<OrchestratorService>,
     task_manager: TaskManager,
     bind: SocketAddr,
@@ -79,11 +84,15 @@ fn build_http_router(
         orchestrator,
         bind,
         orphans: Arc::new(orphans),
+        teardown,
+        shutdown: cancel_token,
     };
 
     Router::new()
         .route("/v1/status", get(status_handler))
         .nest_service("/mcp/coordinator", coord_service)
+        .route("/v1/teardown", post(teardown_handler))
+        .route("/v1/teardown/preview", post(preview_handler))
         .route_layer(middleware::from_fn_with_state(
             token,
             authenticate_coordinator,
@@ -121,6 +130,33 @@ async fn authenticate_coordinator(
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+async fn preview_handler(State(state): State<DaemonHttpState>) -> Json<TeardownResponse> {
+    Json(TeardownResponse(
+        state
+            .teardown
+            .run(true, Some(&state.orchestrator))
+            .await
+            .unwrap_or_else(Report::failure),
+    ))
+}
+
+async fn teardown_handler(State(state): State<DaemonHttpState>) -> Json<TeardownResponse> {
+    // Finish an accepted teardown even if the caller disconnects during cleanup.
+    Json(TeardownResponse(
+        tokio::spawn(async move {
+            let report = state
+                .teardown
+                .run(false, Some(&state.orchestrator))
+                .await
+                .unwrap_or_else(Report::failure);
+            state.shutdown.cancel();
+            report
+        })
+        .await
+        .unwrap_or_else(Report::failure),
+    ))
 }
 
 async fn health_handler(State(state): State<DaemonHttpState>) -> Json<Value> {
@@ -166,6 +202,9 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
     }
     create_state_directory(state_dir)?;
 
+    let canonical =
+        crate::domain::path::strip_windows_verbatim_prefix(&std::fs::canonicalize(state_dir)?);
+    let state_dir = canonical.as_path();
     let _lease = acquire_daemon_lock(state_dir)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let actual_addr = listener.local_addr()?;
@@ -190,8 +229,12 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
     let git = Arc::new(GitWorkspaceManager::configured(state_dir.to_path_buf())?);
     let records = repo.list_agents()?;
     let orphans = git
-        .sweep_orphans(&records.iter().map(|r| r.info.id.to_string()).collect())
+        .sweep_orphans(
+            &records.iter().map(|r| r.info.id.to_string()).collect(),
+            &records.iter().map(|r| r.info.repo_root.clone()).collect(),
+        )
         .await?;
+    let teardown = super::teardown::service(state_dir, git.clone(), Some(repo.clone()));
     let orchestrator = OrchestratorService::new(
         OrchestratorConfig {
             daemon_base_url: base_url.clone(),
@@ -218,6 +261,7 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
 
     let router = build_http_router(
         orphans,
+        teardown,
         Arc::clone(&orchestrator),
         task_manager.clone(),
         actual_addr,
@@ -243,7 +287,7 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
     let shutdown_token = cancel_token.clone();
     let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            tokio::select! { _=shutdown_signal()=>{}, _=shutdown_token.cancelled()=>{} }
             shutdown_token.cancel();
         })
         .await;
@@ -269,7 +313,7 @@ pub(super) fn create_state_directory(state_dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn acquire_daemon_lock(state_dir: &Path) -> Result<std::fs::File, AppError> {
+pub(super) fn acquire_daemon_lock(state_dir: &Path) -> Result<std::fs::File, AppError> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)

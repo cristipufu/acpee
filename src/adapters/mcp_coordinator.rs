@@ -105,7 +105,7 @@ pub struct AwaitEventsParams {
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "crate::wire::WakeConditionDto")]
     pub wake_on: WakeCondition,
-    /// Return only after a matching event newer than this snapshot sequence.
+    /// Return after a matching event newer than this sequence. Older settled tasks contain only id, agent_id, status and outcome_chars. Use inspect_agent for their full outcomes.
     #[serde(default)]
     pub since_seq: Option<u64>,
     /// Maximum seconds to wait before returning a snapshot with `timed_out: true` (clamped between 1 and 600; defaults to 60). If `timed_out: true` while agents are still `running_turn`, simply call `await_events` again.
@@ -354,7 +354,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "await_events",
         title = "Await Sub-Agent Events & Interrupts",
-        description = "Multiplexed event barrier across running workers (filtered by `agent_ids` or `group_id`). With `wake_on: \"interrupt_or_all_done\"`, blocks until EITHER any worker pauses with a `pending_interrupt` (`permission_request` or `worker_question`) OR all watched workers finish their turns (`completed` / `failed`). Returns agent states, task outcomes (including `structured_report`), and `pending_interrupts`.",
+        description = "Multiplexed event barrier across running workers (filtered by `agent_ids` or `group_id`). With `wake_on: \"interrupt_or_all_done\"`, blocks until EITHER any worker pauses with a `pending_interrupt` (`permission_request` or `worker_question`) OR all watched workers finish their turns (`completed` / `failed`). For rolling pools, use `interrupt_or_any_done` to refill one slot as soon as a task settles or a worker exits. Pass the previous seq as since_seq to receive each new full outcome once. Older settled tasks contain id, agent_id, status and outcome_chars. Fetch full task outcomes with inspect_agent. Omitting since_seq returns the full snapshot, including structured_report and pending_interrupts.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

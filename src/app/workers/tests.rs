@@ -59,6 +59,8 @@ async fn start_worker(
         group_id: None,
         worktree_of: None,
         workspace_mode: WorkspaceMode::Shared,
+        workspace_owned: false,
+        workspace_base: None,
         repo_root: dir.into(),
         cwd: dir.into(),
         worktree_branch: None,

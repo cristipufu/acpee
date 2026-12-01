@@ -52,6 +52,7 @@ pub struct TurnOutcome {
 
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
+    pub settled_seq: Option<u64>,
     pub id: TaskId,
     pub agent_id: AgentId,
     pub status: TaskLifecycleStatus,
@@ -67,9 +68,19 @@ pub struct TaskSummary {
     pub id: TaskId,
     pub agent_id: AgentId,
     pub status: TaskLifecycleStatus,
-    pub prompt_preview: String,
-    pub outcome: Option<TurnOutcome>,
-    pub error_message: Option<String>,
-    pub created_at_epoch_ms: i64,
-    pub updated_at_epoch_ms: i64,
+    pub detail: TaskDetail,
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskDetail {
+    Historical {
+        outcome_chars: usize,
+    },
+    Full {
+        prompt_preview: String,
+        outcome: Option<TurnOutcome>,
+        error_message: Option<String>,
+        created_at_epoch_ms: i64,
+        updated_at_epoch_ms: i64,
+    },
 }

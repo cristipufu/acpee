@@ -78,6 +78,7 @@ mod agent;
 mod coordinator;
 mod interrupt;
 mod task;
+mod teardown;
 mod workspace;
 pub(crate) use agent::{
     FindingSeverityDto, ReviewVerdictDto, RolePresetDto, StructuredFindingDto, StructuredReportDto,

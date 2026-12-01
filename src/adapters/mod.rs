@@ -4,3 +4,4 @@ mod daemon_log;
 pub mod mcp_coordinator;
 pub mod mcp_worker;
 pub mod stdio_shim;
+pub(crate) mod teardown;

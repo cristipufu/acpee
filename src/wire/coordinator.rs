@@ -25,6 +25,9 @@ pub(crate) struct SpawnAgentRequestDto {
     #[serde_as(as = "Option<JsonModel>")]
     #[schemars(with = "Option<String>")]
     worktree_of: Option<AgentId>,
+    /// Absolute existing directory prepared by the caller, outside the acpee state directory. Supply repo_root for repository membership. The caller retains ownership. Omit worktree_of and workspace_mode.
+    #[serde(default)]
+    workspace_path: Option<PathBuf>,
     /// Optional workspace isolation override (`"git_worktree"`, `"shared"`, or `"temp_clone"`). When omitted, `"builder"` defaults to `"git_worktree"` and `"advisor"` defaults to `"shared"`. Omit when attaching to a builder.
     #[serde(default)]
     #[serde_as(as = "Option<JsonModel>")]
@@ -90,6 +93,8 @@ json_model!(
 pub(crate) enum WakeConditionDto {
     /// Recommended for fan-out loops: blocks until EITHER any watched agent emits a `pending_interrupt` (needing `resolve_interrupt`) OR every watched agent has finished its active turn (`idle` / `terminated` / `failed`).
     InterruptOrAllDone,
+    /// Rolling pools: wake for a pending interrupt, any watched task settling, or a watched worker exiting.
+    InterruptOrAnyDone,
     /// Wakes on the very next state transition (any single worker finishing, failing, or requesting input). Useful when streaming incremental progress or dispatching paired reviewers as each builder finishes.
     AnyEvent,
     /// Also watch coalesced transcript and plan updates.

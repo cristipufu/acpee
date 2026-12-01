@@ -17,6 +17,7 @@ pub struct SpawnAgentRequest {
     pub profile: String,
     pub role: RolePreset,
     pub repo_root: Option<PathBuf>,
+    pub workspace_path: Option<PathBuf>,
     pub worktree_of: Option<AgentId>,
     pub workspace_mode: Option<WorkspaceMode>,
     pub group_id: Option<GroupId>,
@@ -76,6 +77,7 @@ pub struct DispatchedTaskSummary {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WakeCondition {
     InterruptOrAllDone,
+    InterruptOrAnyDone,
     #[default]
     AnyEvent,
     AnyActivity,

@@ -143,6 +143,19 @@ impl WorkerRegistry {
 
     fn save_spawn_state(&self, record: &AgentRecord) -> Result<(), AppError> {
         let _lifecycle = self.lifecycle();
+        if record.info.role == crate::domain::agent::RolePreset::Builder
+            && self.repo.list_agents()?.iter().any(|other| {
+                other.info.role == record.info.role
+                    && other.info.cwd == record.info.cwd
+                    && !other.status().is_terminal()
+            })
+        {
+            return Err(DomainError::InvalidInput(format!(
+                "a live builder already uses {}",
+                record.info.cwd.display()
+            ))
+            .into());
+        }
         self.repo.upsert_agent(record)?;
         self.events.transition(&record.info.id);
         Ok(())
@@ -234,7 +247,8 @@ impl WorkerRegistry {
         self.cancel_interrupts(id)?;
         let worker = workers.get_mut(id);
         let report = worker.as_ref().and_then(|w| w.latest_report.clone());
-        let (task, next) = history::finish_task(self.repo.as_ref(), task_id, result, report)?;
+        let (mut task, next) = history::finish_task(self.repo.as_ref(), task_id, result, report)?;
+        task.settled_seq = Some(self.events.next_sequence());
         if let Some(worker) = worker {
             let status = if worker.record.status().is_terminal() {
                 worker.record.status()
@@ -247,7 +261,7 @@ impl WorkerRegistry {
         } else {
             self.repo.upsert_task(&task)?;
         }
-        self.events.transition(id);
+        self.events.settled(id);
         Ok(())
     }
 
@@ -333,11 +347,11 @@ impl WorkerRegistry {
         let _lifecycle = self.lifecycle();
         if let Err(error) = result {
             self.restore_failed_shutdown(worker);
-            self.events.transition(id);
+            self.events.settled(id);
             return Err(error);
         }
         worker.end_session(self.repo.as_ref(), AgentStatus::Terminated)?;
-        self.events.transition(id);
+        self.events.settled(id);
         Ok(())
     }
 
@@ -375,7 +389,7 @@ impl WorkerRegistry {
                 {
                     tracing::error!(%id, %error, "could not record worker shutdown");
                 }
-                self.events.transition(&id);
+                self.events.settled(&id);
             }
             if let Err(error) = worker.session.shutdown().await {
                 tracing::error!(%id, %error, "worker shutdown failed");
@@ -416,7 +430,9 @@ impl WorkerRegistry {
                 }
                 worker.session.clone()
             });
-        self.events.transition(id);
+        if session.is_some() {
+            self.events.settled(id);
+        }
         session
     }
 
@@ -508,7 +524,7 @@ impl WorkerRegistry {
                 .interrupts
                 .register_waiter(record.id.clone(), record.agent_id.clone());
             self.save_interrupt(record)?;
-            self.events.transition(&record.agent_id);
+            self.events.interrupt(&record.agent_id);
             RegisteredInterrupt {
                 registry: self,
                 id: &record.id,
@@ -568,13 +584,16 @@ impl WorkerRegistry {
         &self,
         snapshot: &AwaitEventsSnapshot,
         baseline: u64,
-        activity: bool,
+        wake: super::commands::WakeCondition,
     ) -> EventCursor {
         self.events.cursor_for(
-            snapshot.agents.iter().map(|card| &card.agent.info.id),
+            snapshot
+                .agents
+                .iter()
+                .map(|card| (&card.agent.info.id, card.pending_interrupt.is_some())),
             snapshot.seq,
             baseline,
-            activity,
+            wake,
         )
     }
 
@@ -582,11 +601,12 @@ impl WorkerRegistry {
         &self,
         ids: Option<&[AgentId]>,
         group: Option<&GroupId>,
+        since_seq: Option<u64>,
     ) -> Result<AwaitEventsSnapshot, AppError> {
         let _lifecycle = self.lifecycle();
         let workers = self.workers();
         let seq = *self.events.subscribe(true).borrow();
-        history::snapshot(self.repo.as_ref(), seq, ids, group, |id| {
+        history::snapshot(self.repo.as_ref(), seq, since_seq, ids, group, |id| {
             workers
                 .get(id)
                 .map(|w| w.activity.preview().clone())

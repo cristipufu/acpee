@@ -47,6 +47,13 @@ impl GitWorkspaceManager {
         Ok(manager)
     }
 
+    async fn creation_error(&self, id: &AgentId, error: AppError) -> AppError {
+        match self.rollback_incomplete(id).await {
+            Ok(()) => error,
+            Err(cleanup) => AppError::Workspace(format!("{error}; rollback failed: {cleanup}")),
+        }
+    }
+
     async fn git_status_paths(&self, workspace_cwd: &Path) -> Result<Vec<String>, AppError> {
         let porcelain = self
             .run_git(workspace_cwd, &["status", "--porcelain=v1", "-uall"])
@@ -108,6 +115,7 @@ impl GitWorkspaceManager {
             .args(args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
+            .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0");
         #[cfg(windows)]
         {
@@ -164,9 +172,61 @@ impl GitWorkspaceManager {
 
 #[async_trait]
 impl WorkspaceManager for GitWorkspaceManager {
+    fn existing_directory(&self, path: &Path) -> Result<PathBuf, AppError> {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(AppError::Workspace(format!(
+                "workspace_path must be an absolute existing directory: {}",
+                path.display()
+            )));
+        }
+        let cwd = strip_windows_verbatim_prefix(&std::fs::canonicalize(path)?);
+        if cwd.starts_with(inventory::normalized(&self.base_dir)) {
+            return Err(AppError::Workspace(
+                "workspace_path must be outside the state directory".into(),
+            ));
+        }
+        Ok(cwd)
+    }
+
+    async fn adopt(&self, repo: &Path, path: &Path) -> Result<ProvisionedWorkspace, AppError> {
+        if !repo.is_absolute() {
+            return Err(AppError::Workspace("repo_root must be absolute".into()));
+        }
+        let cwd = self.existing_directory(path)?;
+        let repo_root = strip_windows_verbatim_prefix(&tokio::fs::canonicalize(repo).await?);
+        let entries = match self.worktree_list(&repo_root).await {
+            Ok(entries) => entries,
+            Err(AppError::Workspace(error)) if error.contains("not a git repository") => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        let member = entries.into_iter().find(|(path, _)| path == &cwd);
+        let base = if member.is_some() {
+            Some(
+                self.run_git(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
+                    .await?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        Ok(ProvisionedWorkspace {
+            mode: if member.is_some() {
+                WorkspaceMode::GitWorktree
+            } else {
+                WorkspaceMode::Shared
+            },
+            worktree_branch: member.map(|(_, b)| b).filter(|b| !b.is_empty()),
+            owned: false,
+            base,
+            repo_root,
+            cwd,
+        })
+    }
+
     fn planned_cwd(&self, repo: &Path, id: &AgentId, mode: WorkspaceMode) -> PathBuf {
         match mode {
-            WorkspaceMode::Shared => repo.to_owned(),
+            WorkspaceMode::Shared => inventory::normalized(repo),
             WorkspaceMode::GitWorktree => self.base_dir.join("worktrees").join(id.as_str()),
             WorkspaceMode::TempClone => self.base_dir.join("clones").join(id.as_str()),
         }
@@ -208,6 +268,8 @@ impl WorkspaceManager for GitWorkspaceManager {
         match mode {
             WorkspaceMode::Shared => Ok(ProvisionedWorkspace {
                 mode,
+                owned: false,
+                base: None,
                 repo_root: canonical_root.clone(),
                 cwd: canonical_root,
                 worktree_branch: None,
@@ -236,12 +298,7 @@ impl WorkspaceManager for GitWorkspaceManager {
                     )
                     .await
                 {
-                    return match self.rollback_incomplete(agent_id).await {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => Err(AppError::Workspace(format!(
-                            "{error}; rollback failed: {cleanup}"
-                        ))),
-                    };
+                    return Err(self.creation_error(agent_id, error).await);
                 }
 
                 let canonical_wt = tokio::fs::canonicalize(&wt_dir)
@@ -252,6 +309,8 @@ impl WorkspaceManager for GitWorkspaceManager {
                 Ok(ProvisionedWorkspace {
                     mode,
                     repo_root: canonical_root,
+                    owned: true,
+                    base: Some(base.to_owned()),
                     cwd: canonical_wt,
                     worktree_branch: Some(branch),
                 })
@@ -285,18 +344,15 @@ impl WorkspaceManager for GitWorkspaceManager {
                     )
                     .await
                 {
-                    return match self.rollback_incomplete(agent_id).await {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => Err(AppError::Workspace(format!(
-                            "{error}; rollback failed: {cleanup}"
-                        ))),
-                    };
+                    return Err(self.creation_error(agent_id, error).await);
                 }
                 if let Ok(base) = self
                     .run_git(&clone_dir, &["rev-parse", "--verify", "HEAD"])
                     .await
+                    && let Err(error) =
+                        self.write_owner(agent_id, mode, &canonical_root, Some(base.trim()))
                 {
-                    self.write_owner(agent_id, mode, &canonical_root, Some(base.trim()))?;
+                    return Err(self.creation_error(agent_id, error).await);
                 }
 
                 let canonical_clone = tokio::fs::canonicalize(&clone_dir)
@@ -307,6 +363,8 @@ impl WorkspaceManager for GitWorkspaceManager {
                 Ok(ProvisionedWorkspace {
                     mode,
                     repo_root: canonical_root,
+                    owned: true,
+                    base: None,
                     cwd: canonical_clone,
                     worktree_branch: None,
                 })
@@ -328,6 +386,12 @@ impl WorkspaceManager for GitWorkspaceManager {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError> {
+        let cleanup = cleanup && workspace.owned;
+        let removes = match (cleanup, workspace.mode) {
+            (true, WorkspaceMode::GitWorktree) => "worktree",
+            (true, WorkspaceMode::TempClone) => "clone",
+            _ => "nothing",
+        };
         if strategy == MergeStrategy::Discard {
             if cleanup {
                 self.cleanup(workspace).await?;
@@ -335,8 +399,14 @@ impl WorkspaceManager for GitWorkspaceManager {
             return Ok(WorkspaceMergeOutcome {
                 strategy,
                 committed_worktree_changes: false,
-                summary: "discarded worktree changes".into(),
+                summary: if workspace.owned {
+                    "discarded worktree changes"
+                } else {
+                    "caller-owned workspace retained"
+                }
+                .into(),
                 cleaned_up: cleanup,
+                removes,
             });
         }
 
@@ -346,6 +416,17 @@ impl WorkspaceManager for GitWorkspaceManager {
             ));
         };
 
+        if workspace.cwd == workspace.repo_root
+            || !self
+                .worktree_list(&workspace.repo_root)
+                .await?
+                .iter()
+                .any(|(path, selected)| path == &workspace.cwd && selected == branch)
+        {
+            return Err(AppError::Workspace(
+                "merge needs a separate registered worktree on its original branch".into(),
+            ));
+        }
         // Stage & commit any uncommitted builder edits on the isolated branch first so nothing is lost.
         let dirty = !self.git_status_paths(&workspace.cwd).await?.is_empty();
         if dirty {
@@ -365,6 +446,7 @@ impl WorkspaceManager for GitWorkspaceManager {
             .await?;
         }
 
+        let source = format!("refs/heads/{branch}");
         let merge_res = match strategy {
             MergeStrategy::MergeNoFf => {
                 self.run_git(
@@ -378,13 +460,13 @@ impl WorkspaceManager for GitWorkspaceManager {
                         "--no-ff",
                         "-m",
                         &format!("Merge {branch} via acpee"),
-                        branch,
+                        &source,
                     ],
                 )
                 .await
             }
             MergeStrategy::CherryPick => {
-                self.run_git(&workspace.repo_root, &["cherry-pick", branch])
+                self.run_git(&workspace.repo_root, &["cherry-pick", &source])
                     .await
             }
             MergeStrategy::Discard => unreachable_discard(),
@@ -415,6 +497,7 @@ impl WorkspaceManager for GitWorkspaceManager {
             committed_worktree_changes: dirty,
             summary: format!("merged `{branch}` into `{}`", workspace.repo_root.display()),
             cleaned_up: cleanup,
+            removes,
         })
     }
 

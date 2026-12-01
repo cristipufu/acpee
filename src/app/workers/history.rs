@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) fn working_task(id: &AgentId, prompt: &str) -> TaskRecord {
     let now = now_epoch_ms();
     TaskRecord {
+        settled_seq: None,
         id: TaskId::generate(),
         agent_id: id.clone(),
         status: TaskLifecycleStatus::Working,
@@ -129,6 +130,7 @@ pub(super) fn dispatched_tasks(
 pub(super) fn snapshot(
     repo: &dyn StateRepository,
     seq: u64,
+    since_seq: Option<u64>,
     ids: Option<&[AgentId]>,
     group: Option<&GroupId>,
     activity: impl Fn(&AgentId) -> ActivityPreview,
@@ -143,7 +145,7 @@ pub(super) fn snapshot(
         .collect();
     let watched: HashSet<_> = records.iter().map(|a| &a.info.id).collect();
     let tasks = repo
-        .list_task_summaries()?
+        .list_task_summaries(since_seq)?
         .into_iter()
         .filter(|t| watched.contains(&t.agent_id))
         .collect();

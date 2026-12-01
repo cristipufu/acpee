@@ -150,6 +150,14 @@ If a batch is cancelled before it returns, acpee stops its workers and rolls bac
 
 Batch results follow input order. Each entry contains an `agent_id` or its name, profile, and error. Failed launches roll back newly provisioned workspaces. A failed reviewer launch preserves the builder’s worktree.
 
+To run a worker in a directory you prepared, pass an absolute `workspace_path` outside the state directory. Supply `repo_root` to identify its parent repository. A registered worktree on a branch supports merge. A plain directory supports agent work. Each directory can have one live builder, and reviewers can join it with `worktree_of`.
+
+```json
+{"agents":[{"name":"parser","role":"builder","profile":"codex","repo_root":"/src/project","workspace_path":"/src/parser-worktree"}]}
+```
+
+`workspace_owned` in status tells you who handles cleanup. It is true for worktrees and clones acpee creates. Caller-provided directories, their branches, and shared workspaces stay with the caller.
+
 ### Choose a model and reasoning effort
 
 Call `list_profiles` with `{"profile":"claude"}` to see the model names and values offered by your installed adapter. Add the chosen `model` to that call to see its effort levels. Pass `repo_root` too when the project has its own harness settings.
@@ -179,9 +187,26 @@ Use a returned choice value or its unique display name. Omit either field to kee
 | Inspect one worker | `inspect_agent` returns full prompts, transcript, recent stderr, findings, and changed filenames. |
 | Wait for progress | `await_events` waits for the next transition, even when idle. Pass the last `seq` as `since_seq` to wait for a newer event. |
 | Wait for input or completion | `wake_on: "interrupt_or_all_done"` returns immediately for a pending interrupt or a group that has finished. |
+| Refill a rolling pool | Use `wake_on: "interrupt_or_any_done"` to wake on one watched task completing, failing, or being cancelled, a pending interrupt, or a worker exit. |
 | Update a live UI | `wake_on: "any_activity"` includes transcript and plan updates, coalesced over 100 ms. |
 
 Each record in `agents[]` includes the harness’s current model and effort values. Either field can be `null` when unknown. Model switches and harness configuration updates refresh the card, and the last known selection survives daemon restarts.
+
+With `since_seq`, newly settled tasks carry their full outcomes. Older settled tasks contain just `id`, `agent_id`, `status`, and `outcome_chars` (the character count of the serialized outcome, or zero when absent). Fetch the original outcome through `inspect_agent`. Omit `since_seq` for the full snapshot.
+
+**Stable status interface.** In both `acpee --state-dir <dir> status` and `GET /v1/status`, each element of `agents` has these flat fields: `id`, `name`, `profile_id`, `status`, `current_tool_title`, `last_thought`, `last_assistant_line`, `pending_interrupt`, `model`, and `effort`. An unknown value is JSON `null`. Clients can depend on these field names and accept additional fields.
+
+### Close a coordinator
+
+```sh
+acpee --state-dir <dir> teardown --dry-run
+acpee --state-dir <dir> teardown
+```
+
+1. **Preview loss.** Read `agents`, `orphans`, and `totals`. Each row shows the dirty file count (tracked changes plus non-ignored untracked files), commits since the workspace was created, the planned removal, and whether its branch would be deleted. A `null` count means unknown.
+2. **Tear down.** The command stops the workers, removes owned worktrees and clones, and stops a running daemon. It works offline too. Only an owned branch with zero commits beyond its creation base is eligible for deletion. See `kept_branches` for retained branches.
+3. **Check the result.** Both commands print one JSON object. A real run adds `removed` and `branch_deleted` per row. Exit code 1 means an error occurred. Inspect the errors and retry before deleting the state directory. Successful cleanup leaves the directory available to the caller. Live teardown requires a daemon running 0.3.0 or later. An older state directory can be torn down offline.
+
 
 ### Permissions and daemon state
 

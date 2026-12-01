@@ -39,8 +39,10 @@ impl StatusService {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             changes.borrow_and_update();
-            let snapshot = self.snapshot(agent_ids.as_deref(), group_id.as_ref())?;
-            let cursor = self.registry.cursor_for(&snapshot, baseline, activity);
+            let snapshot =
+                self.registry
+                    .snapshot(agent_ids.as_deref(), group_id.as_ref(), since_seq)?;
+            let cursor = self.registry.cursor_for(&snapshot, baseline, wake_on);
             let changed = cursor == EventCursor::Changed;
             let settled = snapshot
                 .agents
@@ -52,6 +54,16 @@ impl StatusService {
                     (!snapshot.pending_interrupts.is_empty() || settled)
                         && (since_seq.is_none() || changed)
                 }
+                WakeCondition::InterruptOrAnyDone => {
+                    changed
+                        || since_seq.is_none()
+                            && (!snapshot.pending_interrupts.is_empty()
+                                || snapshot
+                                    .agents
+                                    .iter()
+                                    .any(|a| a.agent.status().is_terminal())
+                                || snapshot.tasks.iter().any(|t| t.status.is_terminal()))
+                }
                 _ => changed,
             };
             if ready || cursor == EventCursor::Expired {
@@ -61,7 +73,9 @@ impl StatusService {
                 .await
                 .is_err()
             {
-                let mut snapshot = self.snapshot(agent_ids.as_deref(), group_id.as_ref())?;
+                let mut snapshot =
+                    self.registry
+                        .snapshot(agent_ids.as_deref(), group_id.as_ref(), since_seq)?;
                 snapshot.timed_out = true;
                 return Ok(snapshot);
             }
@@ -73,7 +87,7 @@ impl StatusService {
         ids: Option<&[AgentId]>,
         group: Option<&GroupId>,
     ) -> Result<AwaitEventsSnapshot, AppError> {
-        self.registry.snapshot(ids, group)
+        self.registry.snapshot(ids, group, None)
     }
 
     pub async fn inspect_agent(

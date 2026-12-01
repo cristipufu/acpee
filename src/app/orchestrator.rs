@@ -42,6 +42,8 @@ impl OrchestratorService {
         let callbacks = Arc::new(WorkerCallbacks::new(&registry, &permissions, repo));
         let workspaces = Arc::new(WorkspaceService {
             access: Default::default(),
+            gate: Default::default(),
+            closing: Default::default(),
             registry,
             config,
             runtime,

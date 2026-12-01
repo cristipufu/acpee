@@ -7,6 +7,7 @@ mod permissions;
 pub(crate) mod profiles;
 pub mod reactor;
 mod status;
+pub(crate) mod teardown;
 mod turns;
 pub mod views;
 mod workers;

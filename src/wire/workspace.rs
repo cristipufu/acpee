@@ -30,6 +30,7 @@ pub(crate) struct WorkspaceMergeOutcomeDto {
     committed_worktree_changes: bool,
     summary: String,
     cleaned_up: bool,
+    removes: &'static str,
 }
 json_model!(WorkspaceMergeOutcome, WorkspaceMergeOutcomeDto, serialize);
 

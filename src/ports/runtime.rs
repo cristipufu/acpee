@@ -100,6 +100,12 @@ pub trait WorkerSession: Send + Sync {
     async fn shutdown(&self) -> Result<(), AppError>;
 }
 
+/// Stops a previously recorded process tree after checking its OS birth identity.
+#[async_trait]
+pub(crate) trait ProcessReaper: Send + Sync {
+    async fn reap(&self, process: &WorkerProcess) -> Result<(), AppError>;
+}
+
 /// Factory port that spawns and initializes ACP worker subprocesses.
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
