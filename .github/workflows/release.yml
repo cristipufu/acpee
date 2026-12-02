@@ -72,6 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/release-notes.py "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          printf '\nInstall with Homebrew: `brew install ctrlaltship/tap/acpee`.\n' >> "$RUNNER_TEMP/notes.md"
           printf '\n[Full changelog](%s/%s/blob/%s/CHANGELOG.md)\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/notes.md"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

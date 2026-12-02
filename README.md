@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cristipufu/acpee/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/cristipufu/acpee/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0a1020&color=10b981" alt="CI" /></a>
+  <a href="https://github.com/ctrlaltship/acpee/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ctrlaltship/acpee/ci.yml?branch=main&style=flat-square&label=ci&labelColor=0a1020&color=10b981" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-38bdf8?style=flat-square&labelColor=0a1020" alt="Linux | macOS | Windows" />
   <img src="https://img.shields.io/badge/rust-2024-f97316?style=flat-square&labelColor=0a1020" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20Stateless%20%2B%20Tasks-34d399?style=flat-square&labelColor=0a1020" alt="MCP 2026-07-28" />
@@ -111,12 +111,12 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 Install with Homebrew to get acpee and the Codex and Claude ACP adapters together. Install and sign in to the coding CLIs you want to use. Each new worker uses the CLI on the daemon’s `PATH`, so you can update Codex or Claude Code independently.
 
 ```sh
-brew install cristipufu/tap/acpee
+brew install ctrlaltship/tap/acpee
 ```
 
 If a launcher shadows the CLI you want, set `CODEX_PATH` or `CLAUDE_CODE_EXECUTABLE` to an absolute executable path in the environment that starts the daemon. `acpee profiles` shows the CLI selected for each bundled adapter.
 
-**Standalone installs.** Download the [release binary](https://github.com/cristipufu/acpee/releases/latest) for your platform. For Codex workers, use `npm install -g @agentclientprotocol/codex-acp`. For Claude workers, use `npm install -g @agentclientprotocol/claude-agent-acp`. The other profiles use their coding CLI directly. Run `acpee profiles` to see which executable is missing and how to fix it.
+**Standalone installs.** Download the [release binary](https://github.com/ctrlaltship/acpee/releases/latest) for your platform. For Codex workers, use `npm install -g @agentclientprotocol/codex-acp`. For Claude workers, use `npm install -g @agentclientprotocol/claude-agent-acp`. The other profiles use their coding CLI directly. Run `acpee profiles` to see which executable is missing and how to fix it.
 
 ```sh
 # Build optimized single-binary executable

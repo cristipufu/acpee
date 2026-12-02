@@ -37,6 +37,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Verify the documented Homebrew install
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_FORMULA: ctrlaltship/tap/acpee
+        run: |
+          grep -Fx "brew install $HOMEBREW_FORMULA" README.md
+          brew install "$HOMEBREW_FORMULA"
+          brew test "$HOMEBREW_FORMULA"
       - name: Configure git line endings on Windows
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
