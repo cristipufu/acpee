@@ -45,7 +45,11 @@ async fn legacy() -> Result<()> {
     let router = Router::new()
         .route(
             "/health",
-            get(move || async move { Json(json!({"service":"acpee","pid":pid})) }),
+            get(move || async move {
+                // Older daemons under load can take longer than a second to answer.
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                Json(json!({"service":"acpee","pid":pid}))
+            }),
         )
         .route("/v1/status", get(|| async { OLD_RESPONSE }));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });

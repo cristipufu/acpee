@@ -338,6 +338,21 @@ pub(super) fn acquire_daemon_lock(state_dir: &Path) -> Result<std::fs::File, App
         .read(true)
         .write(true)
         .open(state_dir.join("daemon.lock"))?;
+    lock_file(file)
+}
+
+/// Test or hold the existing daemon lease without creating state on disk.
+pub(super) fn lock_existing_daemon_file(
+    state_dir: &Path,
+) -> Result<Option<std::fs::File>, AppError> {
+    match std::fs::File::open(state_dir.join("daemon.lock")) {
+        Ok(file) => lock_file(file).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn lock_file(file: std::fs::File) -> Result<std::fs::File, AppError> {
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => AppError::DaemonAlreadyRunning,
         std::fs::TryLockError::Error(error) => AppError::Io(error),

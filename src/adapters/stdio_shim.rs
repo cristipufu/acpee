@@ -1,9 +1,11 @@
+mod discovery;
 mod mcp_http;
 mod session;
 
-use crate::adapters::daemon_http::{DaemonDiscoveryInfo, daemon_info_path};
+use crate::adapters::daemon_http::DaemonDiscoveryInfo;
 use crate::ports::error::AppError;
 use bytes::Bytes;
+use discovery::{DaemonState, discover};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -16,12 +18,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
+const DISCOVERY_INTERVAL: Duration = Duration::from_millis(60);
 const DEFAULT_DAEMON_BIND: &str = "127.0.0.1:0";
 const DAEMON_BOOT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Ensures the background `acpee` daemon is running in `state_dir`, spawning it detached if needed.
 pub async fn ensure_daemon_running(state_dir: &Path) -> Result<DaemonDiscoveryInfo, AppError> {
-    if let Some(info) = probe_existing_daemon(state_dir).await {
+    if let Some(info) = discovery::wait_for_owner(state_dir, DAEMON_BOOT_TIMEOUT).await? {
         return Ok(info);
     }
 
@@ -69,7 +72,9 @@ pub async fn ensure_daemon_running(state_dir: &Path) -> Result<DaemonDiscoveryIn
     let startup_errors = crate::infra::stderr_tail::StderrTail::capture(stderr);
     let deadline = tokio::time::Instant::now() + DAEMON_BOOT_TIMEOUT;
     loop {
-        if let Some(info) = probe_existing_daemon(state_dir).await {
+        if let Ok(Some(info)) =
+            tokio::time::timeout_at(deadline, probe_existing_daemon(state_dir)).await
+        {
             return Ok(info);
         }
         if let Some(status) = child.try_wait()?
@@ -96,27 +101,14 @@ pub async fn ensure_daemon_running(state_dir: &Path) -> Result<DaemonDiscoveryIn
                 log_path.display()
             )));
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(DISCOVERY_INTERVAL).await;
     }
 }
 
+/// Best-effort readiness check for callers already waiting for a daemon.
+/// A missed observation carries no information about whether the daemon stopped.
 pub async fn probe_existing_daemon(state_dir: &Path) -> Option<DaemonDiscoveryInfo> {
-    let raw = tokio::fs::read(daemon_info_path(state_dir)).await.ok()?;
-    let info: DaemonDiscoveryInfo = serde_json::from_slice(&raw).ok()?;
-    daemon_is_live(info.bind, info.pid).await.then_some(info)
-}
-
-async fn daemon_is_live(addr: SocketAddr, pid: u32) -> bool {
-    if !addr.ip().is_loopback() {
-        return false;
-    }
-    let Ok(Ok((StatusCode::OK, body))) =
-        tokio::time::timeout(Duration::from_secs(1), http_get(addr, "/health", None)).await
-    else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&body)
-        .is_ok_and(|health| health["service"] == "acpee" && health["pid"] == pid)
+    discovery::ready(state_dir).await
 }
 
 pub async fn fetch_daemon_status(state_dir: &Path) -> Result<serde_json::Value, AppError> {
@@ -127,11 +119,19 @@ pub(super) async fn fetch_status(
     state_dir: &Path,
     all: bool,
 ) -> Result<serde_json::Value, AppError> {
-    let Some(info) = probe_existing_daemon(state_dir).await else {
-        return Ok(serde_json::json!({
-            "daemon": "stopped",
-            "hint": "Start via `acpee daemon run` or attach any MCP host to `acpee stdio`."
-        }));
+    let info = match discover(state_dir).await? {
+        DaemonState::Ready(info) => info,
+        DaemonState::OwnedWithoutEndpoint => {
+            return Err(AppError::Runtime(
+                "daemon state directory is in use but its endpoint is unavailable".into(),
+            ));
+        }
+        DaemonState::Stopped => {
+            return Ok(serde_json::json!({
+                "daemon": "stopped",
+                "hint": "Start via `acpee daemon run` or attach any MCP host to `acpee stdio`."
+            }));
+        }
     };
     let (status, body) = http_get(
         info.bind,

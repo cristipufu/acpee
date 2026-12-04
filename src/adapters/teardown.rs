@@ -27,7 +27,7 @@ pub(super) fn service(
 }
 pub(crate) async fn execute(state: &Path, dry: bool) -> Result<Report, AppError> {
     use super::{
-        daemon_http::acquire_daemon_lock,
+        daemon_http::{acquire_daemon_lock, lock_existing_daemon_file},
         stdio_shim::{http_request, probe_existing_daemon},
     };
     let Some(state) = (match std::fs::canonicalize(state) {
@@ -59,20 +59,13 @@ pub(crate) async fn execute(state: &Path, dry: bool) -> Result<Report, AppError>
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let _lease = loop {
-        if dry && !lock.try_exists()? {
-            break None;
-        }
         let lease = if dry {
-            let f = std::fs::File::open(&lock)?;
-            f.try_lock().map(|()| f).map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => AppError::DaemonAlreadyRunning,
-                std::fs::TryLockError::Error(e) => AppError::Io(e),
-            })
+            lock_existing_daemon_file(&state)
         } else {
-            acquire_daemon_lock(&state)
+            acquire_daemon_lock(&state).map(Some)
         };
         match lease {
-            Ok(f) => break Some(f),
+            Ok(lease) => break lease,
             Err(AppError::DaemonAlreadyRunning) if tokio::time::Instant::now() < deadline => (),
             Err(e) => return Err(e),
         }

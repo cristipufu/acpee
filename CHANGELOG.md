@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4
+
+### Preserve worker visibility when a daemon is busy
+
+`acpee status` now allows three seconds for the local daemon’s health check. If the check times out, the command exits with an error so callers can keep the last known workers. A state directory still owned by a daemon during startup also reports temporary unavailability. An unused directory or a stale discovery record left by an exited daemon can still report `stopped`.
+
+An MCP client attaching during daemon startup waits for the existing owner. A timed-out health check no longer triggers another daemon launch. Updating the CLI applies the status fix to existing daemons and their workers.
+
 ## 0.4.3
 
 ### Keep MCP tools connected after an idle period
