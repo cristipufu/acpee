@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2
+
+### Keep acpee tools connected in Agy
+
+Agy could list acpee’s tools and then lose the connection on the next turn. It sent a workspace roots notification that MCP `2026-07-28` removed. When the daemon rejected the notification with HTTP 400, the stdio bridge exited. The bridge now keeps the connection open and serves the next tool call.
+
+If your session has already lost access to acpee’s tools, upgrade acpee and reconnect the MCP server in your client. The daemon and its workers can keep running.
+
+Tool discovery and a `list_profiles` call were verified with Agy 1.5.24, Codex CLI 0.172.0, Claude Code 2.1.336, and Grok 2.0.5 on macOS.
+
 ## 0.4.1
 
 ### Keep coordinator status small on long runs
