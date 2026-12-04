@@ -187,7 +187,7 @@ async fn bridge_stdio_to_http(
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
-    let mut session = McpHttpSession::default();
+    let mut session_id: Option<String> = None;
 
     let mut queued = std::collections::VecDeque::new();
     loop {
@@ -204,9 +204,16 @@ async fn bridge_stdio_to_http(
         }
         let frame = serde_json::from_str::<serde_json::Value>(trimmed).unwrap_or_default();
         let is_spawn = frame["method"] == "tools/call" && frame["params"]["name"] == "spawn_agents";
-        let post = post_mcp_frame(addr, path, trimmed, &frame, &mut session, bearer_token);
-        tokio::pin!(post);
+        let post = post_mcp_frame(
+            addr,
+            path,
+            trimmed,
+            &frame,
+            session_id.as_deref(),
+            bearer_token,
+        );
         let response = if is_spawn {
+            tokio::pin!(post);
             loop {
                 tokio::select! {
                     response = &mut post => break Some(response?),
@@ -227,7 +234,10 @@ async fn bridge_stdio_to_http(
         };
         let Some(response) = response else { continue };
 
-        for out_frame in response {
+        if let Some(id) = response.session_id {
+            session_id = Some(id);
+        }
+        for out_frame in response.jsonrpc_frames {
             stdout.write_all(out_frame.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -236,41 +246,9 @@ async fn bridge_stdio_to_http(
     Ok(())
 }
 
-#[derive(Default)]
-struct McpHttpSession {
+struct McpHttpPostResult {
     session_id: Option<String>,
-    protocol_version: Option<String>,
-}
-
-impl McpHttpSession {
-    fn version_for<'a>(
-        &'a self,
-        method: Option<&str>,
-        explicit: Option<&'a str>,
-    ) -> Option<&'a str> {
-        // A legacy initialize negotiates afresh, even after a modern discovery probe.
-        match method {
-            Some("initialize") => explicit,
-            _ => explicit.or(self.protocol_version.as_deref()),
-        }
-    }
-
-    fn record_accepted(
-        &mut self,
-        session_id: Option<String>,
-        method: Option<&str>,
-        version: Option<&str>,
-    ) {
-        if let Some(id) = session_id {
-            self.session_id = Some(id);
-        }
-        if method == Some("initialize") {
-            self.protocol_version = None;
-        } else if let Some(version) = version {
-            // Later notifications on this pipe can omit request metadata.
-            self.protocol_version = Some(version.to_owned());
-        }
-    }
+    jsonrpc_frames: Vec<String>,
 }
 
 async fn post_mcp_frame(
@@ -278,9 +256,9 @@ async fn post_mcp_frame(
     path: &str,
     body: &str,
     frame: &serde_json::Value,
-    session: &mut McpHttpSession,
+    session_id: Option<&str>,
     bearer_token: Option<&str>,
-) -> Result<Vec<String>, AppError> {
+) -> Result<McpHttpPostResult, AppError> {
     let stream = TcpStream::connect(addr).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -298,20 +276,19 @@ async fn post_mcp_frame(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::ACCEPT, "application/json, text/event-stream");
 
-    let method = frame["method"].as_str();
-    let explicit_version =
-        frame["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
-    if let Some(version) = session.version_for(method, explicit_version) {
+    if let Some(version) =
+        frame["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str()
+    {
         builder = builder.header("MCP-Protocol-Version", version);
     }
-    if let Some(method) = method {
+    if let Some(method) = frame["method"].as_str() {
         builder = builder.header("Mcp-Method", method);
     }
     if let Some(name) = frame["params"]["name"].as_str() {
         builder = builder.header("Mcp-Name", name);
     }
 
-    if let Some(sid) = &session.session_id {
+    if let Some(sid) = session_id {
         builder = builder.header("Mcp-Session-Id", sid);
     }
     if let Some(token) = bearer_token {
@@ -327,49 +304,71 @@ async fn post_mcp_frame(
         .await
         .map_err(|e| AppError::Runtime(format!("daemon HTTP request failed: {e}")))?;
 
-    let returned_sid = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    let content_type = resp
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
     let status = resp.status();
-    let collected = resp
-        .into_body()
+    let (parts, body) = resp.into_parts();
+    let session_id = parts
+        .headers
+        .get("mcp-session-id")
+        .filter(|_| status.is_success())
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let content_type = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let collected = body
         .collect()
         .await
         .map_err(|e| AppError::Runtime(format!("failed reading daemon HTTP body: {e}")))?
         .to_bytes();
 
-    if status.is_success() {
-        session.record_accepted(returned_sid, method, explicit_version);
-    }
-    if status == StatusCode::ACCEPTED || collected.is_empty() {
+    Ok(McpHttpPostResult {
+        session_id,
+        jsonrpc_frames: stdio_response_frames(frame, status, content_type, &collected)?,
+    })
+}
+
+fn is_jsonrpc_notification(frame: &serde_json::Value) -> bool {
+    frame["jsonrpc"] == "2.0"
+        && frame["method"].is_string()
+        && frame.get("id").is_none()
+        && frame
+            .get("params")
+            .is_none_or(|params| params.is_object() || params.is_array())
+}
+
+fn stdio_response_frames(
+    frame: &serde_json::Value,
+    status: StatusCode,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<String>, AppError> {
+    if status == StatusCode::ACCEPTED {
         return Ok(Vec::new());
     }
-
-    let text = String::from_utf8_lossy(&collected);
-    let frames = if content_type.contains("text/event-stream") {
-        extract_sse_data_frames(&text)
-    } else {
-        let compact = text.trim();
-        if compact.is_empty() {
-            Vec::new()
-        } else {
-            let frame: serde_json::Value = serde_json::from_str(compact).map_err(|_| {
-                AppError::Runtime(format!("daemon returned non-JSON response (HTTP {status})"))
-            })?;
-            vec![frame.to_string()]
+    if is_jsonrpc_notification(frame) {
+        if status == StatusCode::BAD_REQUEST {
+            tracing::warn!(method = %frame["method"], %status, "daemon rejected MCP notification");
+            return Ok(Vec::new());
         }
-    };
+        return Err(AppError::Runtime(format!(
+            "unexpected HTTP {status} for MCP notification"
+        )));
+    }
 
-    Ok(frames)
+    let text = String::from_utf8_lossy(body);
+    if content_type.contains("text/event-stream") {
+        return Ok(extract_sse_data_frames(&text));
+    }
+    let compact = text.trim();
+    if compact.is_empty() {
+        return Ok(Vec::new());
+    }
+    let response: serde_json::Value = serde_json::from_str(compact).map_err(|_| {
+        AppError::Runtime(format!("daemon returned non-JSON response (HTTP {status})"))
+    })?;
+    Ok(vec![response.to_string()])
 }
 
 fn extract_sse_data_frames(sse_body: &str) -> Vec<String> {
@@ -444,4 +443,31 @@ pub(super) async fn http_request(
         .map_err(|e| AppError::Runtime(format!("body read error: {e}")))?
         .to_bytes();
     Ok((status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_notification_discards_the_http_bad_request_body() -> Result<(), AppError> {
+        let notification = json!({"jsonrpc":"2.0","method":"example"});
+        let error =
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}});
+        let body = error.to_string();
+        let decode = |frame: &serde_json::Value, status| {
+            stdio_response_frames(frame, status, "application/json", body.as_bytes())
+        };
+        assert!(decode(&notification, StatusCode::BAD_REQUEST)?.is_empty());
+        for frame in [
+            json!({"jsonrpc":"2.0","method":"example","id":null}),
+            json!({"jsonrpc":"2.0","method":"example","params":false}),
+        ] {
+            assert_eq!(decode(&frame, StatusCode::BAD_REQUEST)?, [body.as_str()]);
+        }
+        assert!(decode(&notification, StatusCode::UNAUTHORIZED).is_err());
+        assert!(decode(&notification, StatusCode::INTERNAL_SERVER_ERROR).is_err());
+        Ok(())
+    }
 }

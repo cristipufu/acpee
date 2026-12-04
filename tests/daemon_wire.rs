@@ -355,7 +355,7 @@ async fn verify_auth(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
-async fn verify_stdio_protocol_versions(fixture: &Fixture) -> Result<()> {
+async fn verify_rejected_stdio_notification(fixture: &Fixture) -> Result<()> {
     let mut client = fixture.coordinator()?;
     client.request("server/discover", json!({})).await?;
     client.request("tools/list", json!({})).await?;
@@ -364,12 +364,16 @@ async fn verify_stdio_protocol_versions(fixture: &Fixture) -> Result<()> {
         .await?;
     ensure!(client.call("list_profiles", json!({})).await?.is_array());
 
-    // A client can probe discovery before starting a legacy session on this pipe.
+    Ok(())
+}
+
+async fn verify_legacy_stdio_session(fixture: &Fixture) -> Result<()> {
+    let mut client = fixture.coordinator()?;
     let initialized = client
         .request_with_params(
             "initialize",
             json!({
-                "protocolVersion":"2025-11-25","capabilities":{},
+                "protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}},
                 "clientInfo":{"name":"legacy-fixture","version":"1"}
             }),
         )
@@ -377,6 +381,9 @@ async fn verify_stdio_protocol_versions(fixture: &Fixture) -> Result<()> {
     ensure!(initialized["protocolVersion"] == "2025-11-25");
     client
         .notify("notifications/initialized", json!({}))
+        .await?;
+    client
+        .notify("notifications/roots/list_changed", json!({}))
         .await?;
     let listed = client.request_with_params("tools/list", json!({})).await?;
     ensure!(
@@ -475,7 +482,8 @@ async fn daemon_wire() -> Result<()> {
         std::fs::read_to_string(fixture.state().join("daemon.log"))?.contains("acpee daemon ready")
     );
     verify_auth(&fixture).await?;
-    verify_stdio_protocol_versions(&fixture).await?;
+    verify_rejected_stdio_notification(&fixture).await?;
+    verify_legacy_stdio_session(&fixture).await?;
     let mut client = fixture.coordinator()?;
     verify_profile_options(&fixture, &mut client, &repo).await?;
     let id = exercise_session(&fixture, &mut client, &repo).await?;
