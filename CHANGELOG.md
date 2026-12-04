@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.3
+
+### Keep MCP tools connected after an idle period
+
+An idle Codex coordinator could lose every acpee tool after five minutes. The daemon and its workers kept running, but the next tool call closed the stdio connection and Codex reported `Transport closed`.
+
+The coordinator and worker stdio bridges now renew an expired HTTP session with the original client capabilities and negotiated protocol version. The host keeps its connection. The bridge retries the rejected call once. A tool error or an interrupted HTTP request never triggers automatic replay.
+
+A running daemon can continue serving its workers during the upgrade. A client whose bridge already exited needs one fresh MCP connection to use the fix.
+
+The locked `pin-project-lite` dependency also moves from the withdrawn 0.2.18 release to 0.2.19.
+
 ## 0.4.2
 
 ### Keep acpee tools connected in Agy
