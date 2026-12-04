@@ -187,7 +187,7 @@ async fn bridge_stdio_to_http(
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
-    let mut mcp_session_id: Option<String> = None;
+    let mut session = McpHttpSession::default();
 
     let mut queued = std::collections::VecDeque::new();
     loop {
@@ -202,26 +202,22 @@ async fn bridge_stdio_to_http(
         if trimmed.is_empty() {
             continue;
         }
-        let frame = serde_json::from_str::<serde_json::Value>(trimmed).ok();
-        let is_spawn = frame
-            .as_ref()
-            .is_some_and(|f| f["method"] == "tools/call" && f["params"]["name"] == "spawn_agents");
-        let session_id = mcp_session_id.clone();
-        let post = post_mcp_frame(
-            addr,
-            path,
-            trimmed.as_bytes().to_vec(),
-            session_id.as_deref(),
-            bearer_token,
-        );
+        let frame = serde_json::from_str::<serde_json::Value>(trimmed).unwrap_or_default();
+        let is_spawn = frame["method"] == "tools/call" && frame["params"]["name"] == "spawn_agents";
+        let post = post_mcp_frame(addr, path, trimmed, &frame, &mut session, bearer_token);
         tokio::pin!(post);
         let response = if is_spawn {
             loop {
                 tokio::select! {
-                    response=&mut post=>break Some(response?),
-                    next=lines.next_line()=>{
-                        let Some(next)=next? else {return Ok(());};
-                        if serde_json::from_str::<serde_json::Value>(&next).ok().is_some_and(|f|f["method"]=="notifications/cancelled" && frame.as_ref().is_some_and(|request|f["params"]["requestId"]==request["id"])) {break None;}
+                    response = &mut post => break Some(response?),
+                    next = lines.next_line() => {
+                        let Some(next) = next? else { return Ok(()) };
+                        let cancelled = serde_json::from_str::<serde_json::Value>(&next).ok()
+                            .is_some_and(|message| message["method"] == "notifications/cancelled"
+                                && message["params"]["requestId"] == frame["id"]);
+                        if cancelled {
+                            break None;
+                        }
                         queued.push_back(next);
                     }
                 }
@@ -231,11 +227,7 @@ async fn bridge_stdio_to_http(
         };
         let Some(response) = response else { continue };
 
-        if let Some(new_sid) = response.session_id {
-            mcp_session_id = Some(new_sid);
-        }
-
-        for out_frame in response.jsonrpc_frames {
+        for out_frame in response {
             stdout.write_all(out_frame.as_bytes()).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
@@ -244,18 +236,51 @@ async fn bridge_stdio_to_http(
     Ok(())
 }
 
-struct McpHttpPostResult {
+#[derive(Default)]
+struct McpHttpSession {
     session_id: Option<String>,
-    jsonrpc_frames: Vec<String>,
+    protocol_version: Option<String>,
+}
+
+impl McpHttpSession {
+    fn version_for<'a>(
+        &'a self,
+        method: Option<&str>,
+        explicit: Option<&'a str>,
+    ) -> Option<&'a str> {
+        // A legacy initialize negotiates afresh, even after a modern discovery probe.
+        match method {
+            Some("initialize") => explicit,
+            _ => explicit.or(self.protocol_version.as_deref()),
+        }
+    }
+
+    fn record_accepted(
+        &mut self,
+        session_id: Option<String>,
+        method: Option<&str>,
+        version: Option<&str>,
+    ) {
+        if let Some(id) = session_id {
+            self.session_id = Some(id);
+        }
+        if method == Some("initialize") {
+            self.protocol_version = None;
+        } else if let Some(version) = version {
+            // Later notifications on this pipe can omit request metadata.
+            self.protocol_version = Some(version.to_owned());
+        }
+    }
 }
 
 async fn post_mcp_frame(
     addr: SocketAddr,
     path: &str,
-    body_bytes: Vec<u8>,
-    session_id: Option<&str>,
+    body: &str,
+    frame: &serde_json::Value,
+    session: &mut McpHttpSession,
     bearer_token: Option<&str>,
-) -> Result<McpHttpPostResult, AppError> {
+) -> Result<Vec<String>, AppError> {
     let stream = TcpStream::connect(addr).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -273,21 +298,20 @@ async fn post_mcp_frame(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::ACCEPT, "application/json, text/event-stream");
 
-    if let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-        if let Some(version) =
-            frame["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str()
-        {
-            builder = builder.header("MCP-Protocol-Version", version);
-        }
-        if let Some(method) = frame["method"].as_str() {
-            builder = builder.header("Mcp-Method", method);
-        }
-        if let Some(name) = frame["params"]["name"].as_str() {
-            builder = builder.header("Mcp-Name", name);
-        }
+    let method = frame["method"].as_str();
+    let explicit_version =
+        frame["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
+    if let Some(version) = session.version_for(method, explicit_version) {
+        builder = builder.header("MCP-Protocol-Version", version);
+    }
+    if let Some(method) = method {
+        builder = builder.header("Mcp-Method", method);
+    }
+    if let Some(name) = frame["params"]["name"].as_str() {
+        builder = builder.header("Mcp-Name", name);
     }
 
-    if let Some(sid) = session_id {
+    if let Some(sid) = &session.session_id {
         builder = builder.header("Mcp-Session-Id", sid);
     }
     if let Some(token) = bearer_token {
@@ -295,7 +319,7 @@ async fn post_mcp_frame(
     }
 
     let req = builder
-        .body(Full::new(Bytes::from(body_bytes)))
+        .body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|e| AppError::Runtime(format!("invalid HTTP request: {e}")))?;
 
     let resp = sender
@@ -323,11 +347,11 @@ async fn post_mcp_frame(
         .map_err(|e| AppError::Runtime(format!("failed reading daemon HTTP body: {e}")))?
         .to_bytes();
 
+    if status.is_success() {
+        session.record_accepted(returned_sid, method, explicit_version);
+    }
     if status == StatusCode::ACCEPTED || collected.is_empty() {
-        return Ok(McpHttpPostResult {
-            session_id: returned_sid,
-            jsonrpc_frames: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
 
     let text = String::from_utf8_lossy(&collected);
@@ -345,10 +369,7 @@ async fn post_mcp_frame(
         }
     };
 
-    Ok(McpHttpPostResult {
-        session_id: returned_sid,
-        jsonrpc_frames: frames,
-    })
+    Ok(frames)
 }
 
 fn extract_sse_data_frames(sse_body: &str) -> Vec<String> {

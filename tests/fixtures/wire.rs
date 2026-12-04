@@ -31,10 +31,24 @@ impl McpClient {
     pub async fn request(&mut self, method: &str, mut params: Value) -> Result<Value> {
         params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
             "io.modelcontextprotocol/clientCapabilities":{}});
-        self.sequence += 1;
-        let frame = json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params});
+        self.request_with_params(method, params).await
+    }
+
+    pub async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+            .await
+    }
+
+    async fn send(&mut self, frame: Value) -> Result<()> {
         self.input
             .write_all(format!("{frame}\n").as_bytes())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn request_with_params(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.sequence += 1;
+        self.send(json!({"jsonrpc":"2.0","id":self.sequence,"method":method,"params":params}))
             .await?;
         let line =
             tokio::time::timeout(std::time::Duration::from_secs(30), self.output.next_line())

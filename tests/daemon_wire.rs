@@ -355,6 +355,38 @@ async fn verify_auth(fixture: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn verify_stdio_protocol_versions(fixture: &Fixture) -> Result<()> {
+    let mut client = fixture.coordinator()?;
+    client.request("server/discover", json!({})).await?;
+    client.request("tools/list", json!({})).await?;
+    client
+        .notify("notifications/roots/list_changed", json!({}))
+        .await?;
+    ensure!(client.call("list_profiles", json!({})).await?.is_array());
+
+    // A client can probe discovery before starting a legacy session on this pipe.
+    let initialized = client
+        .request_with_params(
+            "initialize",
+            json!({
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"legacy-fixture","version":"1"}
+            }),
+        )
+        .await?;
+    ensure!(initialized["protocolVersion"] == "2025-11-25");
+    client
+        .notify("notifications/initialized", json!({}))
+        .await?;
+    let listed = client.request_with_params("tools/list", json!({})).await?;
+    ensure!(
+        listed["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    Ok(())
+}
+
 async fn verify_profile_options(
     fixture: &Fixture,
     client: &mut McpClient,
@@ -443,6 +475,7 @@ async fn daemon_wire() -> Result<()> {
         std::fs::read_to_string(fixture.state().join("daemon.log"))?.contains("acpee daemon ready")
     );
     verify_auth(&fixture).await?;
+    verify_stdio_protocol_versions(&fixture).await?;
     let mut client = fixture.coordinator()?;
     verify_profile_options(&fixture, &mut client, &repo).await?;
     let id = exercise_session(&fixture, &mut client, &repo).await?;
