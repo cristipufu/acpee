@@ -16,7 +16,6 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::StatusCode;
-use rmcp::task_manager::TaskManager;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::{Deserialize, Serialize};
@@ -55,12 +54,11 @@ fn build_http_router(
     orphans: Vec<PathBuf>,
     teardown: Teardown,
     orchestrator: Arc<OrchestratorService>,
-    task_manager: TaskManager,
     bind: SocketAddr,
     cancel_token: CancellationToken,
     token: CoordinatorToken,
 ) -> Router {
-    let coordinator = CoordinatorMcpServer::new(Arc::clone(&orchestrator), task_manager);
+    let coordinator = CoordinatorMcpServer::new(Arc::clone(&orchestrator));
     let coord_cfg = StreamableHttpServerConfig::default()
         .with_json_response(true)
         .with_cancellation_token(cancel_token.child_token());
@@ -263,7 +261,6 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
         repo.clone(),
         Arc::new(StaticProfileCatalog::with_builtins()),
     );
-    let task_manager = TaskManager::new();
     let cancel_token = CancellationToken::new();
 
     let coordinator_token = CoordinatorToken::generate();
@@ -281,7 +278,6 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
         orphans,
         teardown,
         Arc::clone(&orchestrator),
-        task_manager.clone(),
         actual_addr,
         cancel_token.clone(),
         coordinator_token,
@@ -310,10 +306,10 @@ pub async fn run_daemon(bind: SocketAddr, state_dir: &Path) -> Result<(), AppErr
         })
         .await;
 
-    // Deterministic teardown: cancel HTTP streams, abort task_manager, reap all ACP process groups, remove discovery file.
+    // Deterministic teardown: drain workspace operations, reap all ACP process groups, remove discovery file.
     maintenance.abort();
     cancel_token.cancel();
-    task_manager.shutdown();
+    let _workspace_lease = orchestrator.workspaces.teardown_lease(false).await;
     orchestrator.turns.shutdown_all().await;
     let _ = tokio::fs::remove_file(daemon_info_path(state_dir)).await;
 

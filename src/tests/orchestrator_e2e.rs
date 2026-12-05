@@ -261,11 +261,16 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
     let reviewer_id = reviewer.agent_id.clone();
     assert_eq!(reviewer.cwd, builder_wt);
     assert_ne!(builder_wt, repo_root);
+    let board_id = svc
+        .board
+        .create_work_item("Ship v2", "Build, review and merge", &[])?
+        .work_item_id;
     // 1. Dispatch Builder; it should pause on the harness’s `cargo test` request!
     let dispatched = svc
         .turns
         .dispatch_prompts(
             vec![DispatchPromptItem {
+                work_item_id: Some(board_id.clone()),
                 agent_id: builder_id.clone(),
                 prompt: "BUILD_FEATURE".into(),
             }],
@@ -279,6 +284,24 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
         .ok_or_else(|| AppError::Runtime("expected pending permission interrupt".into()))?;
     assert!(matches!(intr.kind, InterruptKind::PermissionRequest { .. }));
 
+    let detail = svc.board.get_work_item(&board_id, &Default::default())?;
+    assert_eq!(detail.pending_interrupts[0].id, intr.id);
+    assert!(
+        svc.board
+            .update_work_item(
+                &board_id,
+                crate::domain::work_item::WorkItemChanges {
+                    state: Some(crate::domain::work_item::WorkItemState::Done),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(
+        detail.item.active_agent_ids,
+        std::slice::from_ref(&builder_id)
+    );
+    assert_eq!(dispatched[0].work_item_id.as_ref(), Some(&board_id));
     let inspection = svc.status.inspect_agent(&builder_id, 8, false).await?;
     assert_eq!(
         inspection
@@ -318,6 +341,7 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
         .turns
         .dispatch_prompts(
             vec![DispatchPromptItem {
+                work_item_id: Some(board_id.clone()),
                 agent_id: reviewer_id.clone(),
                 prompt: "Review this change".into(),
             }],
@@ -357,16 +381,39 @@ async fn reviewer_reads_builders_worktree_and_only_owner_can_merge() -> Result<(
     );
     assert!(
         svc.workspaces
-            .merge_worktree(&reviewer_id, MergeStrategy::Discard, true)
+            .start_merge(&reviewer_id, MergeStrategy::Discard, true, Some(&board_id))
+            .await?
+            .wait()
             .await
             .is_err()
     );
     // 5. Merge Builder's isolated worktree into `main` and clean up worktree + branch!
     let merged = svc
         .workspaces
-        .merge_worktree(&builder_id, MergeStrategy::MergeNoFf, true)
+        .start_merge(&builder_id, MergeStrategy::MergeNoFf, true, Some(&board_id))
+        .await?
+        .wait()
         .await?;
     assert!(merged.cleaned_up);
+    let detail = svc.board.get_work_item(&board_id, &Default::default())?;
+    assert_eq!(detail.turns.len(), 2);
+    assert_eq!(
+        svc.board
+            .get_work_item_turn(&board_id, &detail.turns[1].task_id)?
+            .cwd,
+        builder_wt
+    );
+    assert_eq!(detail.turns[0].role, RolePreset::Reviewer);
+    assert_eq!(detail.turns[0].status, TaskLifecycleStatus::Completed);
+    assert_eq!(detail.merges.len(), 2);
+    use crate::ports::work_items::MergeStatus;
+    assert!(
+        matches!(&detail.merges[1].status, MergeStatus::Failed {error} if error.contains("only the owner"))
+    );
+    assert!(
+        matches!(&detail.merges[0].status, MergeStatus::Succeeded {outcome} if outcome.cleaned_up)
+    );
+    assert!(detail.item.ready());
     assert!(
         !builder_wt.exists(),
         "builder worktree must not leak after cleanup"

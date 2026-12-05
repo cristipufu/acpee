@@ -55,6 +55,7 @@ define_id!(
     InterruptId,
     "int"
 );
+define_id!(WorkItemId, "wi");
 define_id!(
     /// Logical batch/cohort label used to group parallel fan-out agents so `await_events` can watch them together (e.g. `"sprint-auth"`).
     GroupId,

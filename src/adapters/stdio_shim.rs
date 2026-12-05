@@ -111,6 +111,45 @@ pub async fn probe_existing_daemon(state_dir: &Path) -> Option<DaemonDiscoveryIn
     discovery::ready(state_dir).await
 }
 
+/// The CLI uses the same stateless authenticated tool call as an MCP host.
+pub(super) async fn board_call(
+    state_dir: &Path,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
+    let info = ensure_daemon_running(state_dir).await?;
+    let endpoint = HttpEndpoint {
+        addr: info.bind,
+        path: "/mcp/coordinator",
+        bearer_token: Some(info.coordinator_token.expose_secret()),
+    };
+    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":name,"arguments":arguments,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}
+    }});
+    let reply = endpoint
+        .post(&request.to_string(), &request, None, None)
+        .await?;
+    for frame in reply.frames(&request)? {
+        let response: serde_json::Value =
+            serde_json::from_str(&frame).map_err(|e| AppError::Runtime(e.to_string()))?;
+        if response["id"] != 1 {
+            continue;
+        }
+        if let Some(error) = response["error"]["message"].as_str() {
+            return Err(AppError::Runtime(error.into()));
+        }
+        let result = &response["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| AppError::Runtime("missing board tool result".into()))?;
+        if result["isError"] == true {
+            return Err(AppError::Runtime(text.into()));
+        }
+        return serde_json::from_str(text).map_err(|e| AppError::Runtime(e.to_string()));
+    }
+    Err(AppError::Runtime("missing board tool response".into()))
+}
+
 pub async fn fetch_daemon_status(state_dir: &Path) -> Result<serde_json::Value, AppError> {
     fetch_status(state_dir, false).await
 }

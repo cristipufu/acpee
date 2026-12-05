@@ -22,7 +22,7 @@ pub(crate) enum MergeStrategyDto {
 json_model!(MergeStrategy, MergeStrategyDto, serialize, deserialize);
 
 #[serde_as]
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "WorkspaceMergeOutcome")]
 pub(crate) struct WorkspaceMergeOutcomeDto {
     #[serde_as(as = "JsonModel")]
@@ -30,9 +30,14 @@ pub(crate) struct WorkspaceMergeOutcomeDto {
     committed_worktree_changes: bool,
     summary: String,
     cleaned_up: bool,
-    removes: &'static str,
+    removes: String,
 }
-json_model!(WorkspaceMergeOutcome, WorkspaceMergeOutcomeDto, serialize);
+json_model!(
+    WorkspaceMergeOutcome,
+    WorkspaceMergeOutcomeDto,
+    serialize,
+    deserialize
+);
 
 #[serde_as]
 #[derive(Serialize)]

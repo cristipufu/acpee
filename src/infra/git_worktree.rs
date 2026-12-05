@@ -452,7 +452,7 @@ impl WorkspaceManager for GitWorkspaceManager {
                 }
                 .into(),
                 cleaned_up: cleanup,
-                removes,
+                removes: removes.into(),
             });
         }
 
@@ -543,7 +543,7 @@ impl WorkspaceManager for GitWorkspaceManager {
             committed_worktree_changes: dirty,
             summary: format!("merged `{branch}` into `{}`", workspace.repo_root.display()),
             cleaned_up: cleanup,
-            removes,
+            removes: removes.into(),
         })
     }
 

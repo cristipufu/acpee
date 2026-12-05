@@ -79,6 +79,22 @@ impl EventClock {
         }
     }
 
+    pub(super) fn changed_agents(&self, after: u64) -> Vec<(AgentId, u64)> {
+        let events = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if after >= events.seq {
+            return Vec::new();
+        }
+        events
+            .agents
+            .iter()
+            .filter(|(_, s)| s.activity > after)
+            .map(|(id, s)| (id.clone(), s.activity))
+            .collect()
+    }
+    pub(super) fn started(&self) -> u64 {
+        self.started
+    }
+
     pub fn transition(&self, id: &AgentId) {
         self.publish(std::iter::once(id.clone()), EventKind::Transition);
     }
@@ -89,11 +105,17 @@ impl EventClock {
     pub fn interrupt(&self, id: &AgentId) {
         self.publish(std::iter::once(id.clone()), EventKind::Interrupt);
     }
-    // Snapshot readers and writers hold the registry lifecycle lock. A coalesced
-    // activity event may advance the clock before publication, but no snapshot
-    // can observe an intervening sequence until the durable write is complete.
-    pub fn next_sequence(&self) -> u64 {
-        *self.activity.borrow() + 1
+    /// Publish the same sequence stored on the turn. Progress callbacks can run
+    /// concurrently, and status readers may take a cursor without the registry lock.
+    pub(super) fn commit_settlement<E>(
+        &self,
+        id: &AgentId,
+        persist: impl FnOnce(u64) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        persist(state.seq + 1)?;
+        self.publish_locked(&mut state, std::iter::once(id.clone()), EventKind::Settled);
+        Ok(())
     }
 
     pub fn activity(self: &Arc<Self>, id: &AgentId) {
@@ -113,6 +135,15 @@ impl EventClock {
 
     fn publish(&self, ids: impl IntoIterator<Item = AgentId>, kind: EventKind) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.publish_locked(&mut state, ids, kind);
+    }
+
+    fn publish_locked(
+        &self,
+        state: &mut EventHistory,
+        ids: impl IntoIterator<Item = AgentId>,
+        kind: EventKind,
+    ) {
         state.seq += 1;
         let seq = state.seq;
         for id in ids {

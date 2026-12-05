@@ -1,3 +1,5 @@
+#[path = "fixtures/board.rs"]
+mod board;
 #[path = "fixtures/creation.rs"]
 mod creation;
 #[path = "fixtures/worktree_lifecycle.rs"]
@@ -151,10 +153,14 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
         .await?;
     let rejected = client.request("tools/call", json!({"name":"steer_or_cancel","arguments":{"agent_id":id,"op":"switch_model","value":"rejected"}})).await?;
     ensure!(rejected["isError"] == true);
+    let assignment = client
+        .call("create_work_item", json!({"title":"Build and verify"}))
+        .await?;
+    let work_item = &assignment["work_item_id"];
     client
         .call(
             "dispatch_prompts",
-            json!({"items":[{"agent_id":id,"prompt":"build"}]}),
+            json!({"items":[{"agent_id":id,"prompt":"build","work_item_id":work_item}]}),
         )
         .await?;
     let snapshot = wait(client).await?;
@@ -221,6 +227,22 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
     client.call("resolve_interrupt", json!({"interrupt_id":snapshot["pending_interrupts"][0]["id"],"action":"answer","answer":"JSON"})).await?;
     let question = wait(client).await?;
     let interrupt = &question["pending_interrupts"][0];
+    let resumed = client
+        .call(
+            "await_events",
+            json!({
+                "agent_ids":[id], "compact":true, "since_seq":question["seq"],
+                "wake_on":"interrupt_or_any_done", "timeout_secs":1
+            }),
+        )
+        .await?;
+    ensure!(
+        resumed["timed_out"] == false && resumed["pending_interrupts"][0]["id"] == interrupt["id"]
+    );
+    let detail = client
+        .call("get_work_item", json!({"work_item_id":work_item}))
+        .await?;
+    ensure!(detail["pending_interrupts"][0]["id"] == interrupt["id"]);
     ensure!(
         interrupt["kind"]["choices"] == json!(["Unit", "Integration", "Both"])
             && interrupt["kind"]["context"] == "Choose test coverage."
@@ -236,6 +258,17 @@ async fn exercise_session(fixture: &Fixture, client: &mut McpClient, repo: &Path
         snapshot["tasks"][0]["outcome"]["assistant_text"] == "finished turn 1",
         "{snapshot}"
     );
+    let detail = client
+        .call("get_work_item", json!({"work_item_id":work_item}))
+        .await?;
+    ensure!(detail["turns"][0]["verdict"] == "approved");
+    let full = client
+        .call(
+            "get_work_item_turn",
+            json!({"work_item_id":work_item,"task_id":detail["turns"][0]["task_id"]}),
+        )
+        .await?;
+    ensure!(full["task"]["outcome"] == snapshot["tasks"][0]["outcome"]);
     ensure!(
         snapshot["tasks"][0]["outcome"]["structured_report"]["metadata"]
             == json!({"checks":[true,3,{"label":"local"}]}),
@@ -633,6 +666,9 @@ async fn main() -> Result<()> {
         Some("grok") => peer::run(false).await,
         Some("claude-agent-acp") => peer::run(true).await,
         _ => {
+            board::exercise()
+                .await
+                .context("durable board over MCP and CLI")?;
             status::exercise().await.context("status contract")?;
             lifecycle::concurrent_coordinators()
                 .await

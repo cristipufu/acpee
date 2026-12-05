@@ -54,7 +54,7 @@ pub struct WorkspaceMergeOutcome {
     pub committed_worktree_changes: bool,
     pub summary: String,
     pub cleaned_up: bool,
-    pub removes: &'static str,
+    pub removes: String,
 }
 
 #[async_trait]

@@ -53,14 +53,19 @@ impl LiveWorker {
         }
     }
 
-    fn begin_turn(&mut self, repo: &dyn StateRepository, prompt: &str) -> Result<TaskId, AppError> {
+    fn begin_turn(
+        &mut self,
+        repo: &dyn StateRepository,
+        prompt: &str,
+        work_item_id: Option<crate::domain::ids::WorkItemId>,
+    ) -> Result<TaskId, AppError> {
         if matches!(
             self.record.status(),
             AgentStatus::RunningTurn | AgentStatus::AwaitingInterrupt
         ) {
             return Err(DomainError::AgentBusy(self.record.info.id.clone()).into());
         }
-        let task = history::working_task(&self.record.info.id, prompt);
+        let task = history::working_task(&self.record.info.id, prompt, work_item_id);
         history::save_turn(
             repo,
             &mut self.record,
@@ -236,13 +241,14 @@ impl WorkerRegistry {
         &self,
         id: &AgentId,
         prompt: &str,
+        work_item_id: Option<crate::domain::ids::WorkItemId>,
     ) -> Result<(TaskId, Arc<dyn WorkerSession>), AppError> {
         let _lifecycle = self.lifecycle();
         let mut workers = self.workers();
         let worker = workers
             .get_mut(id)
             .ok_or_else(|| DomainError::AgentNotFound(id.clone()))?;
-        let task_id = worker.begin_turn(self.repo.as_ref(), prompt)?;
+        let task_id = worker.begin_turn(self.repo.as_ref(), prompt, work_item_id)?;
         self.activity().remove(id);
         self.events.transition(id);
         Ok((task_id, worker.session.clone()))
@@ -260,31 +266,33 @@ impl WorkerRegistry {
         let worker = workers.get_mut(id);
         let report = worker.as_ref().and_then(|w| w.latest_report.clone());
         let (mut task, next) = history::finish_task(self.repo.as_ref(), task_id, result, report)?;
-        task.settled_seq = Some(self.events.next_sequence());
-        if let Some(worker) = worker {
-            let status = if worker.record.status().is_terminal() {
-                worker.record.status()
+        self.events.commit_settlement(id, |seq| {
+            task.settled_seq = Some(seq);
+            if let Some(worker) = worker {
+                let status = if worker.record.status().is_terminal() {
+                    worker.record.status()
+                } else {
+                    next
+                };
+                history::save_turn(self.repo.as_ref(), &mut worker.record, status, &task, None)?;
+                worker.active_task_id = None;
+                if let Some(activity) = self.activity().get_mut(id) {
+                    activity.finish_turn();
+                }
             } else {
-                next
-            };
-            history::save_turn(self.repo.as_ref(), &mut worker.record, status, &task, None)?;
-            worker.active_task_id = None;
-            if let Some(activity) = self.activity().get_mut(id) {
-                activity.finish_turn();
+                self.repo.upsert_task(&task)?;
             }
-        } else {
-            self.repo.upsert_task(&task)?;
-        }
-        self.events.settled(id);
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn dispatched_tasks(
         &self,
         ids: Vec<TaskId>,
+        wait_seq: u64,
     ) -> Result<Vec<DispatchedTaskSummary>, AppError> {
         let _lifecycle = self.lifecycle();
-        history::dispatched_tasks(self.repo.as_ref(), ids)
+        history::dispatched_tasks(self.repo.as_ref(), ids, wait_seq)
     }
 
     pub(super) fn session(&self, id: &AgentId) -> Result<Arc<dyn WorkerSession>, AppError> {
@@ -631,6 +639,27 @@ impl WorkerRegistry {
         })
     }
 
+    pub(super) fn compact_snapshot(
+        &self,
+        scope: &crate::ports::repository::WaitScope<'_>,
+        baseline: Option<u64>,
+    ) -> Result<AwaitEventsSnapshot, AppError> {
+        let _lifecycle = self.lifecycle();
+        let head = *self.events.subscribe(true).borrow();
+        let baseline = baseline.unwrap_or(head);
+        let expired = baseline < self.events.started() || baseline > head;
+        let after = if expired { head } else { baseline };
+        let page = self
+            .repo
+            .wait_page(scope, after, head, &self.events.changed_agents(after))?;
+        let mut snapshot = history::cards(page.seq, page.agents, page.tasks, page.pending, |id| {
+            self.preview(id)
+        });
+        snapshot.has_more = page.has_more;
+        snapshot.resync_required = expired || page.history_pruned;
+        Ok(snapshot)
+    }
+
     pub(super) fn status_snapshot(&self, all: bool) -> Result<StatusSnapshot, AppError> {
         // Read the cursor first so a subsequent await cannot skip a transition
         // committed while this independent WAL snapshot was being assembled.
@@ -649,7 +678,13 @@ impl WorkerRegistry {
         })
     }
 
-    pub(super) fn inspect(&self, id: &AgentId, limit: usize) -> Result<AgentInspection, AppError> {
+    pub(super) fn inspect(
+        &self,
+        id: &AgentId,
+        limit: usize,
+        task: Option<&TaskId>,
+        task_limit: Option<u32>,
+    ) -> Result<AgentInspection, AppError> {
         let _lifecycle = self.lifecycle();
         let workers = self.workers();
         let live = workers.get(id);
@@ -671,7 +706,7 @@ impl WorkerRegistry {
                 .list_pending_interrupts()?
                 .into_iter()
                 .find(|i| i.agent_id == *id),
-            tasks: self.repo.agent_tasks(id)?,
+            tasks: self.repo.agent_tasks(id, task, task_limit)?,
             files_changed: None,
         })
     }

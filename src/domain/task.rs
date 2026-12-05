@@ -55,6 +55,7 @@ pub struct TaskRecord {
     pub settled_seq: Option<u64>,
     pub id: TaskId,
     pub agent_id: AgentId,
+    pub work_item_id: Option<crate::ids::WorkItemId>,
     pub status: TaskLifecycleStatus,
     pub prompt: String,
     pub outcome: Option<TurnOutcome>,
@@ -67,12 +68,17 @@ pub struct TaskRecord {
 pub struct TaskSummary {
     pub id: TaskId,
     pub agent_id: AgentId,
+    pub work_item_id: Option<crate::ids::WorkItemId>,
     pub status: TaskLifecycleStatus,
     pub detail: TaskDetail,
 }
 
 #[derive(Debug, Clone)]
 pub enum TaskDetail {
+    Brief {
+        summary: String,
+        verdict: Option<crate::agent::ReviewVerdict>,
+    },
     Historical {
         outcome_chars: usize,
     },

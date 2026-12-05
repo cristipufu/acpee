@@ -51,7 +51,13 @@ macro_rules! string_ids {
         }
     )+};
 }
-string_ids!(AgentId, GroupId, TaskId, InterruptId);
+string_ids!(
+    AgentId,
+    GroupId,
+    TaskId,
+    InterruptId,
+    crate::domain::ids::WorkItemId
+);
 impl<T> SerializeAs<Vec<T>> for JsonModel
 where
     JsonModel: SerializeAs<T>,
@@ -79,6 +85,7 @@ mod coordinator;
 mod interrupt;
 mod task;
 mod teardown;
+mod work_item;
 mod workspace;
 pub(crate) use agent::{
     FindingSeverityDto, ReviewVerdictDto, RolePresetDto, StructuredFindingDto, StructuredReportDto,
@@ -88,4 +95,5 @@ pub(crate) use coordinator::{
     DispatchPromptItemDto, DispatchWaitModeDto, SpawnAgentRequestDto, SteerOperationDto,
     WakeConditionDto,
 };
+pub(crate) use work_item::WorkItemStateDto;
 pub(crate) use workspace::MergeStrategyDto;

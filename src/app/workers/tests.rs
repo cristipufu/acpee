@@ -81,7 +81,7 @@ async fn failed_shutdown_preserves_retry_after_concurrent_turn_completion() -> R
     let dir = tempfile::tempdir()?;
     let session = Arc::new(RetryableSession::default());
     let (registry, id) = start_worker(dir.path(), session.clone()).await?;
-    let (task, handle) = registry.begin_turn(&id, "build")?;
+    let (task, handle) = registry.begin_turn(&id, "build", None)?;
     let kill = registry.kill(&id);
     tokio::pin!(kill);
     tokio::select! {
@@ -91,7 +91,7 @@ async fn failed_shutdown_preserves_retry_after_concurrent_turn_completion() -> R
     registry.complete_turn(&id, &task, handle.prompt("build".into()).await)?;
     session.finish_shutdown.notify_one();
     assert!(kill.await.is_err());
-    let inspection = registry.inspect(&id, 0)?;
+    let inspection = registry.inspect(&id, 0, None, None)?;
     assert_eq!(inspection.agent.status(), AgentStatus::Failed);
     assert_eq!(inspection.tasks[0].status, TaskLifecycleStatus::Completed);
     registry.close_idle(&id).await?;
@@ -106,7 +106,7 @@ async fn failed_shutdown_preserves_retry_after_concurrent_turn_completion() -> R
 async fn dropping_a_question_restores_the_turn_and_removes_the_waiter() -> Result<(), AppError> {
     let dir = tempfile::tempdir()?;
     let (registry, id) = start_worker(dir.path(), Arc::new(RetryableSession::default())).await?;
-    registry.begin_turn(&id, "build")?;
+    registry.begin_turn(&id, "build", None)?;
     let question = InterruptRecord {
         id: InterruptId::generate(),
         agent_id: id.clone(),
@@ -127,12 +127,12 @@ async fn dropping_a_question_restores_the_turn_and_removes_the_waiter() -> Resul
             result=&mut wait => return Err(AppError::Runtime(format!("question completed early: {result:?}"))),
             ()=std::future::ready(())=>{}
         }
-        let paused = registry.inspect(&id, 0)?;
+        let paused = registry.inspect(&id, 0, None, None)?;
         assert_eq!(paused.agent.status(), AgentStatus::AwaitingInterrupt);
         assert_eq!(paused.tasks[0].status, TaskLifecycleStatus::InputRequired);
         assert_eq!(registry.pending_count(), 1);
     }
-    let resumed = registry.inspect(&id, 0)?;
+    let resumed = registry.inspect(&id, 0, None, None)?;
     assert_eq!(resumed.agent.status(), AgentStatus::RunningTurn);
     assert_eq!(resumed.tasks[0].status, TaskLifecycleStatus::Working);
     assert!(resumed.pending_interrupt.is_none());

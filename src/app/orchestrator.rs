@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 /// Composes the use cases for one daemon. Each service owns its operations and dependencies.
 pub struct OrchestratorService {
+    pub feed: Arc<dyn crate::ports::activity_feed::ActivityFeed>,
+    pub board: Arc<dyn crate::ports::work_items::WorkItemRepository>,
     pub turns: Arc<TurnService>,
     pub permissions: Arc<PermissionService>,
     pub status: Arc<StatusService>,
@@ -27,6 +29,8 @@ impl OrchestratorService {
         repo: Arc<dyn StateRepository>,
         profiles: Arc<dyn ProfileCatalog>,
     ) -> Arc<Self> {
+        let feed: Arc<dyn crate::ports::activity_feed::ActivityFeed> = repo.clone();
+        let board: Arc<dyn crate::ports::work_items::WorkItemRepository> = repo.clone();
         let registry = WorkerRegistry::new(repo.clone());
         let permissions = Arc::new(PermissionService {
             registry: registry.clone(),
@@ -50,8 +54,11 @@ impl OrchestratorService {
             workspaces,
             profiles,
             callbacks,
+            board: board.clone(),
         });
         Arc::new(Self {
+            feed,
+            board,
             turns,
             permissions,
             status,

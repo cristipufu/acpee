@@ -1,4 +1,9 @@
+mod activity_feed;
+#[cfg(test)]
+mod board_tests;
 mod status;
+mod wait_page;
+mod work_items;
 use crate::domain::agent::{AgentRecord, WorkerProcess};
 use crate::domain::ids::{AgentId, InterruptId, TaskId};
 use crate::domain::interrupt::InterruptRecord;
@@ -9,6 +14,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+impl From<rusqlite::Error> for AppError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
 
 /// SQLite WAL implementation of [`StateRepository`].
 pub struct SqliteStateRepository {
@@ -122,6 +133,8 @@ impl SqliteStateRepository {
         migration
             .execute_batch(include_str!("sqlite_repo/status.sql"))
             .map_err(|e| AppError::Storage(e.to_string()))?;
+        migration.execute_batch(include_str!("sqlite_repo/work_items.sql"))?;
+        migration.execute_batch(include_str!("sqlite_repo/activity_feed.sql"))?;
         migration
             .commit()
             .map_err(|e| AppError::Storage(e.to_string()))
@@ -281,6 +294,9 @@ impl StateRepository for SqliteStateRepository {
         let storage = |e: rusqlite::Error| AppError::Storage(e.to_string());
         let transaction = connection.transaction().map_err(storage)?;
         store_agent(&transaction, agent)?;
+        if let Some(item) = &task.work_item_id {
+            work_items::link_turn(&transaction, item, task)?;
+        }
         store_task(&transaction, task)?;
         if let Some(record) = interrupt {
             store_interrupt(&transaction, record)?;
@@ -324,6 +340,16 @@ impl StateRepository for SqliteStateRepository {
         Ok(out)
     }
 
+    fn wait_page(
+        &self,
+        scope: &crate::ports::repository::WaitScope<'_>,
+        after: u64,
+        head: u64,
+        changed: &[(AgentId, u64)],
+    ) -> Result<crate::ports::repository::WaitPage, AppError> {
+        wait_page::read(&self.lock_conn(), scope, after, head, changed)
+    }
+
     fn list_task_summaries(&self, since_seq: Option<u64>) -> Result<Vec<TaskSummary>, AppError> {
         status::task_summaries(&self.lock_conn(), since_seq, true)
     }
@@ -335,11 +361,23 @@ impl StateRepository for SqliteStateRepository {
         status::read(&self.path, all)
     }
 
-    fn agent_tasks(&self, agent: &AgentId) -> Result<Vec<TaskRecord>, AppError> {
+    fn agent_tasks(
+        &self,
+        agent: &AgentId,
+        task: Option<&TaskId>,
+        limit: Option<u32>,
+    ) -> Result<Vec<TaskRecord>, AppError> {
+        if let Some(task) = task {
+            let record = self
+                .get_task(task)?
+                .filter(|record| record.agent_id == *agent)
+                .ok_or_else(|| crate::domain::error::DomainError::TaskNotFound(task.clone()))?;
+            return Ok(vec![record]);
+        }
         status::records(
             &self.lock_conn(),
-            "SELECT record_json FROM tasks WHERE agent_id = ?1 ORDER BY updated_at_ms DESC",
-            params![agent.as_str()],
+            "SELECT record_json FROM tasks WHERE agent_id = ?1 ORDER BY updated_at_ms DESC LIMIT ?2",
+            params![agent.as_str(), limit.map(i64::from).unwrap_or(-1)],
         )
     }
 
@@ -366,25 +404,32 @@ impl StateRepository for SqliteStateRepository {
     }
 
     fn reconcile_after_crash(&self, now_epoch_ms: i64) -> Result<usize, AppError> {
+        self.lock_conn().execute("UPDATE work_item_merges SET status='interrupted',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),error='daemon restarted during Git operation; inspect repository before retrying' WHERE status='pending'",[])?;
         let mut reconciled = 0usize;
-        for mut agent in self.list_agents()? {
-            if !agent.status().is_terminal() {
-                agent.transition_to(crate::domain::agent::AgentStatus::Failed)?;
-                self.upsert_agent(&agent)?;
-                reconciled += 1;
-            }
+        let agents: Vec<AgentRecord> = status::records(
+            &self.lock_conn(),
+            "SELECT record_json FROM agents WHERE status NOT IN ('failed','terminated')",
+            [],
+        )?;
+        for mut agent in agents {
+            agent.transition_to(crate::domain::agent::AgentStatus::Failed)?;
+            self.upsert_agent(&agent)?;
+            reconciled += 1;
         }
-        for mut task in self.list_tasks()? {
-            if !task.status.is_terminal() {
-                task.status = task
-                    .status
-                    .transition_to(crate::domain::task::TaskLifecycleStatus::Failed)?;
-                task.error_message =
-                    Some("daemon restarted while task was in progress; worktree preserved".into());
-                task.updated_at_epoch_ms = now_epoch_ms;
-                task.settled_seq = Some(now_epoch_ms.max(0) as u64 * 1000);
-                self.upsert_task(&task)?;
-            }
+        let tasks: Vec<TaskRecord> = status::records(
+            &self.lock_conn(),
+            "SELECT record_json FROM tasks WHERE status IN ('working','input_required')",
+            [],
+        )?;
+        for mut task in tasks {
+            task.status = task
+                .status
+                .transition_to(crate::domain::task::TaskLifecycleStatus::Failed)?;
+            task.error_message =
+                Some("daemon restarted while task was in progress; worktree preserved".into());
+            task.updated_at_epoch_ms = now_epoch_ms;
+            task.settled_seq = Some(now_epoch_ms.max(0) as u64 * 1000);
+            self.upsert_task(&task)?;
         }
         for mut intr in self.list_pending_interrupts()? {
             intr.status = crate::domain::interrupt::InterruptStatus::Cancelled;

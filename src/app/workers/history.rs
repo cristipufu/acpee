@@ -13,9 +13,14 @@ use crate::ports::repository::StateRepository;
 use crate::ports::runtime::PromptTurnResult;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn working_task(id: &AgentId, prompt: &str) -> TaskRecord {
+pub(super) fn working_task(
+    id: &AgentId,
+    prompt: &str,
+    work_item_id: Option<crate::domain::ids::WorkItemId>,
+) -> TaskRecord {
     let now = now_epoch_ms();
     TaskRecord {
+        work_item_id,
         settled_seq: None,
         id: TaskId::generate(),
         agent_id: id.clone(),
@@ -106,6 +111,7 @@ pub(super) fn save_interrupt(
 pub(super) fn dispatched_tasks(
     repo: &dyn StateRepository,
     ids: Vec<TaskId>,
+    wait_seq: u64,
 ) -> Result<Vec<DispatchedTaskSummary>, AppError> {
     let pending: HashMap<_, _> = repo
         .list_pending_interrupts()?
@@ -117,7 +123,9 @@ pub(super) fn dispatched_tasks(
             let task = repo.get_task(&id)?.ok_or(DomainError::TaskNotFound(id))?;
             let pending_interrupt = pending.get(&task.agent_id).cloned();
             Ok(DispatchedTaskSummary {
+                wait_seq,
                 task_id: task.id,
+                work_item_id: task.work_item_id,
                 agent_id: task.agent_id,
                 status: task.status,
                 outcome: task.outcome,
@@ -180,6 +188,8 @@ pub(super) fn cards(
     AwaitEventsSnapshot {
         seq,
         timed_out: false,
+        has_more: false,
+        resync_required: false,
         agents,
         tasks,
         pending_interrupts,

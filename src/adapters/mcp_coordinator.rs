@@ -1,7 +1,11 @@
+use super::work_items::{
+    CreateWorkItem, GetWorkItem, GetWorkItemTurn, ListWorkItems, UpdateWorkItem, ids,
+};
 use crate::app::orchestrator::{
     DispatchPromptItem, DispatchWaitMode, OrchestratorService, SpawnAgentRequest, SteerOperation,
-    WakeCondition,
+    WaitView, WakeCondition,
 };
+use crate::domain::ids::WorkItemId;
 use crate::domain::ids::{AgentId, GroupId, InterruptId};
 use crate::domain::interrupt::InterruptResolution;
 use crate::ports::workspace::MergeStrategy;
@@ -13,7 +17,6 @@ use rmcp::model::{
     ServerCapabilities, ServerConfig, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
-use rmcp::task_manager::TaskManager;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, schemars, tool, tool_handler, tool_router,
 };
@@ -25,6 +28,10 @@ use std::time::Duration;
 
 const COORDINATOR_INSTRUCTIONS: &str = "\
 `acpee` orchestrates stateful coding agent harnesses (`agy`, `claude`, `codex`, `grok`, `gemini`, `opencode`, `goose`) over the Agent Client Protocol (ACP).
+
+For long-running work, create one work item per assignment and link each builder turn, review and merge with its work_item_id. Close the item after verifying the result. list_work_items shows open work. get_work_item shows current blockers, recent verdicts and Git attempts. Use get_work_item_turn(work_item_id, task_id) for one full report and its findings.
+
+Use compact: true on await_events. Start since_seq at the batch's dispatch_prompts wait_seq, then pass the last returned seq for the same scope. If adding another batch to a watched pool, keep the existing cursor. Drain has_more pages. On resync_required refresh open items and continue from the returned seq. Keep unanswered interrupts until resolved.
 
 ## Standard Orchestration Playbooks
 
@@ -106,9 +113,12 @@ pub struct AwaitEventsParams {
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "crate::wire::WakeConditionDto")]
     pub wake_on: WakeCondition,
-    /// Pass the previous snapshot's seq to wait for a fresh matching event. Only tasks settled since that cursor include their full outcome. Older settled tasks carry id, agent_id, status and outcome_chars. Omit for a full snapshot, or use inspect_agent to retrieve an older outcome.
+    /// For compact waits, start with the dispatch batch's wait_seq and continue with each returned seq in the same scope. Omit to watch from now. The legacy view without compact includes historical rows.
     #[serde(default)]
     pub since_seq: Option<u64>,
+    /// Use true for long-running work. Returns active work, unanswered interrupts and brief new completions since the cursor. On has_more, call again with the returned seq. With no cursor, start watching from now.
+    #[serde(default)]
+    pub compact: bool,
     /// Maximum seconds to wait before returning a snapshot with `timed_out: true` (clamped between 1 and 600; defaults to 60). If `timed_out: true` while agents are still `running_turn`, simply call `await_events` again.
     #[serde(default = "default_await_timeout_secs")]
     pub timeout_secs: u64,
@@ -205,6 +215,12 @@ pub struct InspectAgentParams {
     /// Maximum number of recent transcript entries (prompts, assistant messages, thoughts, tool calls) to return from the worker's ring buffer (defaults to 25).
     #[serde(default = "default_transcript_limit")]
     pub transcript_limit: usize,
+    /// Optional exact task ID. Returns only this turn in tasks. Useful for reading a detailed result for an unlinked turn.
+    #[serde(default)]
+    pub task_id: Option<String>,
+    /// Maximum number of recent full tasks. Use zero for a live inspection without old prompts or outcomes. Omit for all retained turns.
+    #[serde(default)]
+    pub task_limit: Option<u32>,
     /// Whether to list changed filenames in the worker's workspace (defaults to `true`).
     #[serde(default = "default_true")]
     pub include_files: bool,
@@ -222,6 +238,11 @@ const fn default_true() -> bool {
 #[serde_as]
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MergeWorktreeParams {
+    /// Optional open work item in which to record this Git operation and its result.
+    #[serde(default)]
+    #[serde_as(as = "Option<JsonModel>")]
+    #[schemars(with = "Option<String>")]
+    pub work_item_id: Option<WorkItemId>,
     /// Pass the original worker's agent_id. For a builder with an attached reviewer, use the builder's ID.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "String")]
@@ -238,21 +259,132 @@ pub struct MergeWorktreeParams {
 #[derive(Clone)]
 pub struct CoordinatorMcpServer {
     orchestrator: Arc<OrchestratorService>,
-    task_manager: TaskManager,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl CoordinatorMcpServer {
     #[must_use]
-    pub fn new(orchestrator: Arc<OrchestratorService>, task_manager: TaskManager) -> Self {
+    pub fn new(orchestrator: Arc<OrchestratorService>) -> Self {
         Self {
             orchestrator,
-            task_manager,
             tool_router: Self::tool_router(),
         }
     }
 
+    #[tool(
+        name = "create_work_item",
+        title = "Create a Durable Work Item",
+        description = "Record an outcome before assigning a worker. Returns its durable ID. Pass that ID to dispatch_prompts and merge_worktree to track multiple turns and decisions together.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn create_work_item(
+        &self,
+        Parameters(p): Parameters<CreateWorkItem>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(self.orchestrator.board.create_work_item(
+            &p.title,
+            &p.description,
+            &ids(p.depends_on),
+        ))
+    }
+
+    #[tool(
+        name = "list_work_items",
+        title = "List Work Items",
+        description = "List up to 25 open items, newest first. Filter by state or ready_only and use next_before to continue. Rows include dependencies and active worker IDs.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_work_items(
+        &self,
+        Parameters(p): Parameters<ListWorkItems>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(
+            self.orchestrator.board.list_work_items(
+                p.state
+                    .unwrap_or(crate::domain::work_item::WorkItemState::Open),
+                p.ready_only,
+                p.before.map(WorkItemId::from_raw).as_ref(),
+            ),
+        )
+    }
+
+    #[tool(
+        name = "get_work_item",
+        title = "Inspect a Work Item",
+        description = "Read pending questions and the latest eight turn summaries and Git attempts. Use the returned cursors for older pages or get_work_item_turn for the full findings of a single review.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_work_item(
+        &self,
+        Parameters(p): Parameters<GetWorkItem>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(self.orchestrator.board.get_work_item(
+            &WorkItemId::from_raw(p.work_item_id),
+            &crate::ports::work_items::HistoryPosition {
+                turns_before: p.turns_before.map(crate::domain::ids::TaskId::from_raw),
+                merges_before: p.merges_before.map(crate::domain::ids::TaskId::from_raw),
+            },
+        ))
+    }
+
+    #[tool(
+        name = "get_work_item_turn",
+        title = "Read One Work Item Turn",
+        description = "Fetch the complete prompt, final outcome, structured findings, role and original workspace for one linked builder or reviewer turn, including archived turns.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_work_item_turn(
+        &self,
+        Parameters(p): Parameters<GetWorkItemTurn>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(self.orchestrator.board.get_work_item_turn(
+            &WorkItemId::from_raw(p.work_item_id),
+            &crate::domain::ids::TaskId::from_raw(p.task_id),
+        ))
+    }
+
+    #[tool(
+        name = "update_work_item",
+        title = "Edit or Close a Work Item",
+        description = "Change an open item's title, description or dependencies. Close explicitly with done or cancelled after its turns and merges settle. A finished turn leaves the item open.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn update_work_item(
+        &self,
+        Parameters(p): Parameters<UpdateWorkItem>,
+    ) -> Result<CallToolResult, McpError> {
+        tool_result(
+            self.orchestrator
+                .board
+                .update_work_item(&WorkItemId::from_raw(p.work_item_id.clone()), p.into()),
+        )
+    }
     #[tool(
         name = "list_profiles",
         title = "List ACP Agent Profiles",
@@ -355,7 +487,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "await_events",
         title = "Await Sub-Agent Events & Interrupts",
-        description = "Wait for watched work and return agents, tasks, pending_interrupts and a seq cursor. Use interrupt_or_any_done to refill a rolling pool or interrupt_or_all_done to wait for a batch. Resolve pending interrupts with resolve_interrupt. Pass the returned seq as since_seq on the next wait to avoid repeating full outcomes. Retrieve an older task's full outcome with inspect_agent on its agent_id.",
+        description = "Wait for watched work and return agents, tasks, pending_interrupts and a seq cursor. Use interrupt_or_any_done to refill a rolling pool or interrupt_or_all_done to wait for a batch. Resolve pending interrupts with resolve_interrupt. Set compact to true for a rolling pool or durable board. Start with the dispatch wait_seq, then pass each returned seq as since_seq. Compact waits include active turns, pending questions and brief new completions. Fetch full findings with get_work_item_turn or inspect_agent(agent_id, task_id).",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -371,12 +503,17 @@ impl CoordinatorMcpServer {
         match self
             .orchestrator
             .status
-            .await_since(
+            .wait(
                 params.agent_ids,
                 params.group_id,
                 params.wake_on,
                 params.since_seq,
                 Duration::from_secs(capped_secs),
+                if params.compact {
+                    WaitView::SinceCursor
+                } else {
+                    WaitView::FullHistory
+                },
             )
             .await
         {
@@ -444,7 +581,7 @@ impl CoordinatorMcpServer {
     #[tool(
         name = "inspect_agent",
         title = "Inspect Sub-Agent Activity, Plan & Transcript",
-        description = "Inspect one worker's activity, pending interrupt, latest structured report, plan, transcript tail and recent stderr. The tasks array includes full prompts and outcomes. Match a task by id to recover an outcome summarized by await_events. Set include_files to list changed filenames.",
+        description = "Inspect one worker's activity, pending interrupt, latest structured report, plan, transcript tail and recent stderr. Pass task_id to fetch one full outcome or task_limit to bound the number of recent turns. Set include_files to list changed filenames.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -459,10 +596,15 @@ impl CoordinatorMcpServer {
         match self
             .orchestrator
             .status
-            .inspect_agent(
+            .inspect_turns(
                 &params.agent_id,
                 params.transcript_limit,
                 params.include_files,
+                params
+                    .task_id
+                    .map(crate::domain::ids::TaskId::from_raw)
+                    .as_ref(),
+                params.task_limit,
             )
             .await
         {
@@ -486,32 +628,67 @@ impl CoordinatorMcpServer {
     )]
     async fn merge_worktree(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(params): Parameters<MergeWorktreeParams>,
-    ) -> Result<CallToolResult, McpError> {
-        match self
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let operation = self
             .orchestrator
             .workspaces
-            .merge_worktree(&params.agent_id, params.strategy, params.cleanup)
-            .await
+            .start_merge(
+                &params.agent_id,
+                params.strategy,
+                params.cleanup,
+                params.work_item_id.as_ref(),
+            )
+            .await;
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(error) => {
+                return Ok(
+                    CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
+                );
+            }
+        };
+        if let Some(attempt) = &operation.attempt
+            && context
+                .meta
+                .client_capabilities()
+                .is_some_and(|caps| caps.supports_tasks())
         {
-            Ok(outcome) => json_result(&outcome),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
+            return Ok(
+                rmcp::model::CreateTaskResult::new(super::mcp_merge_task::metadata(attempt)).into(),
+            );
         }
+        tool_result(operation.wait().await).map(Into::into)
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CoordinatorMcpServer {
     fn get_info(&self) -> ServerConfig {
-        let capabilities = ServerCapabilities::builder()
+        let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_tasks()
             .build();
+        capabilities
+            .extensions
+            .get_or_insert_with(Default::default)
+            .insert(super::mcp_events::EXTENSION.into(), Default::default());
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("acpee", env!("CARGO_PKG_VERSION")))
             .with_instructions(COORDINATOR_INSTRUCTIONS)
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, McpError> {
+        super::mcp_events::handle(
+            self.orchestrator.feed.as_ref(),
+            request,
+            context.extensions.get::<http::request::Parts>(),
+        )
     }
 
     async fn get_task(
@@ -519,8 +696,9 @@ impl ServerHandler for CoordinatorMcpServer {
         request: rmcp::model::GetTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        let detailed = self.task_manager.get_task(&request.task_id)?;
-        Ok(GetTaskResult::new(detailed))
+        let attempt =
+            super::mcp_merge_task::find(self.orchestrator.board.as_ref(), &request.task_id)?;
+        Ok(GetTaskResult::new(super::mcp_merge_task::detail(&attempt)?))
     }
 
     async fn update_task(
@@ -528,11 +706,8 @@ impl ServerHandler for CoordinatorMcpServer {
         request: UpdateTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let pairs = request
-            .input_responses
-            .into_iter()
-            .collect::<Vec<(String, serde_json::Value)>>();
-        self.task_manager.update_task(&request.task_id, pairs)
+        // A merge never requests client input. The Tasks protocol ignores unknown response keys.
+        super::mcp_merge_task::find(self.orchestrator.board.as_ref(), &request.task_id).map(|_| ())
     }
 
     async fn cancel_task(
@@ -540,7 +715,8 @@ impl ServerHandler for CoordinatorMcpServer {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        self.task_manager.cancel_task(&request.task_id)
+        // Once journaled, a Git operation runs to completion under its workspace lease.
+        super::mcp_merge_task::find(self.orchestrator.board.as_ref(), &request.task_id).map(|_| ())
     }
 }
 
@@ -552,7 +728,21 @@ pub(super) fn mcp_json<T: serde::Serialize>(val: &T) -> Result<CallToolResult, M
     )]))
 }
 
-fn json_result<T>(value: &T) -> Result<CallToolResult, McpError>
+fn tool_result<T>(
+    result: Result<T, crate::ports::error::AppError>,
+) -> Result<CallToolResult, McpError>
+where
+    JsonModel: serde_with::SerializeAs<T>,
+{
+    match result {
+        Ok(value) => json_result(&value),
+        Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
+            e.to_string(),
+        )])),
+    }
+}
+
+pub(super) fn json_result<T>(value: &T) -> Result<CallToolResult, McpError>
 where
     JsonModel: serde_with::SerializeAs<T>,
 {

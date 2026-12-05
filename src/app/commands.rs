@@ -56,6 +56,7 @@ pub enum SpawnResult {
 /// Prompt assignment dispatched to an existing spawned worker via `dispatch_prompts`.
 #[derive(Debug, Clone)]
 pub struct DispatchPromptItem {
+    pub work_item_id: Option<crate::domain::ids::WorkItemId>,
     pub agent_id: AgentId,
     pub prompt: String,
 }
@@ -70,6 +71,8 @@ pub enum DispatchWaitMode {
 
 #[derive(Debug, Clone)]
 pub struct DispatchedTaskSummary {
+    pub wait_seq: u64,
+    pub work_item_id: Option<crate::domain::ids::WorkItemId>,
     pub task_id: TaskId,
     pub agent_id: AgentId,
     pub status: TaskLifecycleStatus,
@@ -94,4 +97,12 @@ pub enum SteerOperation {
     SetMode,
     SwitchModel,
     KillAgent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitView {
+    FullHistory,
+    SinceCursor,
+    /// Internal dispatch barrier. Only unfinished work can hold the batch open.
+    ActiveBatch,
 }

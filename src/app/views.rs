@@ -5,6 +5,8 @@ use crate::domain::task::{TaskRecord, TaskSummary};
 #[derive(Debug, Clone)]
 pub struct AwaitEventsSnapshot {
     pub timed_out: bool,
+    pub has_more: bool,
+    pub resync_required: bool,
     pub seq: u64,
     pub agents: Vec<AgentCard>,
     pub tasks: Vec<TaskSummary>,

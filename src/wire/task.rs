@@ -39,6 +39,9 @@ pub(crate) struct TaskRecordDto {
     settled_seq: Option<u64>,
     #[serde_as(as = "JsonModel")]
     id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<JsonModel>")]
+    work_item_id: Option<WorkItemId>,
     #[serde_as(as = "JsonModel")]
     agent_id: AgentId,
     #[serde_as(as = "JsonModel")]
@@ -58,6 +61,9 @@ json_model!(TaskRecord, TaskRecordDto, serialize, deserialize);
 pub(crate) struct TaskSummaryDto {
     #[serde_as(as = "JsonModel")]
     id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<JsonModel>")]
+    work_item_id: Option<WorkItemId>,
     #[serde_as(as = "JsonModel")]
     agent_id: AgentId,
     #[serde_as(as = "JsonModel")]
@@ -71,6 +77,12 @@ json_model!(TaskSummary, TaskSummaryDto, serialize);
 #[derive(Serialize)]
 #[serde(remote = "TaskDetail", untagged)]
 enum TaskDetailDto {
+    Brief {
+        summary: String,
+        #[serde_as(as = "Option<JsonModel>")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verdict: Option<ReviewVerdict>,
+    },
     Historical {
         outcome_chars: usize,
     },
@@ -91,10 +103,16 @@ enum TaskDetailDto {
 struct StoredTaskSummary {
     #[serde_as(as = "JsonModel")]
     id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<JsonModel>")]
+    work_item_id: Option<WorkItemId>,
     #[serde_as(as = "JsonModel")]
     agent_id: AgentId,
     #[serde_as(as = "JsonModel")]
     status: TaskLifecycleStatus,
+    summary: Option<String>,
+    #[serde_as(as = "Option<JsonModel>")]
+    verdict: Option<ReviewVerdict>,
     outcome_chars: Option<usize>,
     prompt_preview: Option<String>,
     #[serde_as(as = "Option<JsonModel>")]
@@ -108,9 +126,13 @@ impl<'de> serde_with::DeserializeAs<'de, TaskSummary> for JsonModel {
     fn deserialize_as<D: serde::Deserializer<'de>>(d: D) -> Result<TaskSummary, D::Error> {
         use serde::de::Error;
         let row = StoredTaskSummary::deserialize(d)?;
-        let detail = match row.outcome_chars {
-            Some(outcome_chars) => TaskDetail::Historical { outcome_chars },
-            None => TaskDetail::Full {
+        let detail = match (row.summary, row.outcome_chars) {
+            (Some(summary), _) => TaskDetail::Brief {
+                summary,
+                verdict: row.verdict,
+            },
+            (None, Some(outcome_chars)) => TaskDetail::Historical { outcome_chars },
+            (None, None) => TaskDetail::Full {
                 prompt_preview: row
                     .prompt_preview
                     .ok_or_else(|| D::Error::missing_field("prompt_preview"))?,
@@ -126,6 +148,7 @@ impl<'de> serde_with::DeserializeAs<'de, TaskSummary> for JsonModel {
         };
         Ok(TaskSummary {
             id: row.id,
+            work_item_id: row.work_item_id,
             agent_id: row.agent_id,
             status: row.status,
             detail,

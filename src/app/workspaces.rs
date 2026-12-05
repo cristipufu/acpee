@@ -2,18 +2,20 @@ use super::commands::*;
 use super::workers::{WorkerRegistry, now_epoch_ms};
 use crate::domain::agent::{AgentInfo, AgentStatus, RolePreset, WorkspaceMode};
 use crate::domain::error::DomainError;
-use crate::domain::ids::{AgentId, WorkerToken};
+use crate::domain::ids::{AgentId, WorkItemId, WorkerToken};
 use crate::ports::error::AppError;
 use crate::ports::profiles::{ProfileCatalog, ProfileHealth};
 use crate::ports::runtime::{
     AgentRuntime, LoopbackMcpEndpoint, RuntimeEventSink, SpawnSessionSpec,
 };
+use crate::ports::work_items::WorkItemMerge;
 use crate::ports::workspace::{
     MergeStrategy, ProvisionedWorkspace, SeedReport, WorkspaceManager, WorkspaceMergeOutcome,
 };
 use std::sync::Arc;
 
 pub struct WorkspaceService {
+    pub(super) board: Arc<dyn crate::ports::work_items::WorkItemRepository>,
     pub(super) gate: Arc<tokio::sync::RwLock<()>>,
     pub(super) closing: tokio_util::sync::CancellationToken,
     pub(super) access: super::workspace_access::WorkspaceAccess,
@@ -24,6 +26,20 @@ pub struct WorkspaceService {
     pub(super) callbacks: Arc<dyn RuntimeEventSink>,
     pub(super) workspaces: Arc<dyn WorkspaceManager>,
 }
+/// The task owns its workspace lease through Git completion, even if the caller disconnects.
+pub struct MergeOperation {
+    pub attempt: Option<WorkItemMerge>,
+    completion: tokio::task::JoinHandle<Result<WorkspaceMergeOutcome, AppError>>,
+}
+
+impl MergeOperation {
+    pub async fn wait(self) -> Result<WorkspaceMergeOutcome, AppError> {
+        self.completion
+            .await
+            .map_err(|error| AppError::Runtime(error.to_string()))?
+    }
+}
+
 impl WorkspaceService {
     pub async fn spawn_agents(
         self: &Arc<Self>,
@@ -368,11 +384,50 @@ impl WorkspaceService {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError> {
-        let service = self.clone();
-        let id = agent_id.clone();
-        tokio::spawn(async move { service.merge(&id, strategy, cleanup).await })
+        self.start_merge(agent_id, strategy, cleanup, None)
+            .await?
+            .wait()
             .await
-            .map_err(|error| AppError::Runtime(error.to_string()))?
+    }
+
+    pub async fn start_merge(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        strategy: MergeStrategy,
+        cleanup: bool,
+        work_item: Option<&WorkItemId>,
+    ) -> Result<MergeOperation, AppError> {
+        let lease = self.gate.clone().read_owned().await;
+        if self.closing.is_cancelled() {
+            return Err(AppError::Runtime("daemon is tearing down".into()));
+        }
+        let attempt = work_item
+            .map(|item| self.board.begin_work_item_merge(item, agent_id, strategy))
+            .transpose()?;
+        let task = attempt.as_ref().map(|record| record.task_id.clone());
+        let service = self.clone();
+        let agent_id = agent_id.clone();
+        let completion = tokio::spawn(async move {
+            let _lease = lease;
+            let result = service.merge(&agent_id, strategy, cleanup).await;
+            if let Some(task) = task
+                && let Err(error) = service.board.finish_work_item_merge(&task, result.as_ref())
+            {
+                let outcome = match &result {
+                    Ok(value) => value.summary.clone(),
+                    Err(cause) => cause.to_string(),
+                };
+                tracing::error!(%task, %outcome, %error, "could not record Git result");
+                return Err(AppError::Storage(format!(
+                    "Git operation returned {outcome}. Could not record the result: {error}. Inspect the repository before retrying."
+                )));
+            }
+            result
+        });
+        Ok(MergeOperation {
+            attempt,
+            completion,
+        })
     }
 
     async fn merge(
@@ -381,10 +436,6 @@ impl WorkspaceService {
         strategy: MergeStrategy,
         cleanup: bool,
     ) -> Result<WorkspaceMergeOutcome, AppError> {
-        let _lease = self.gate.read().await;
-        if self.closing.is_cancelled() {
-            return Err(AppError::Runtime("daemon is tearing down".into()));
-        }
         let record = self.registry.agent(agent_id)?;
         if record.status() == AgentStatus::Spawning {
             return Err(DomainError::AgentBusy(agent_id.clone()).into());

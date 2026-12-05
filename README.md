@@ -89,6 +89,11 @@ See [docs/architecture.md](docs/architecture.md) for sequence diagrams and full 
 ### Coordinator Tools (`/mcp/coordinator`)
 | Tool | Purpose |
 | :--- | :--- |
+| `create_work_item` | Record a goal, its acceptance criteria and dependencies |
+| `list_work_items` | Find open, completed or cancelled work and filter for ready assignments |
+| `get_work_item` | Read current blockers, recent turn summaries, review verdicts and Git attempts |
+| `get_work_item_turn` | Fetch one linked turn’s full prompt, report and findings by ID |
+| `update_work_item` | Edit an open item, replace its dependencies or record the closing decision |
 | `list_profiles` | List available harnesses, or query one profile for model and reasoning-effort choices |
 | `spawn_agents` | Choose each worker’s model and effort. Start workers in `shared`, `git_worktree`, or `temp_clone` workspaces, or attach a fresh harness to a builder with `worktree_of` |
 | `dispatch_prompts` | Send task instructions to existing worker sessions (`async` or `until_interrupt_or_done`) |
@@ -158,6 +163,30 @@ To run a worker in a directory you prepared, pass an absolute `workspace_path` o
 
 `workspace_owned` in status tells you who handles cleanup. It is true for worktrees and clones acpee creates. Caller-provided directories, their branches, and shared workspaces stay with the caller.
 
+### Track work across coordinator sessions
+
+Create a work item and pass its `work_item_id` on each builder or reviewer entry in `dispatch_prompts`. Start the reviewer with `worktree_of` set to the builder’s agent ID. A request for changes can lead to another turn on the same item. Pass the item ID and the owning builder’s agent ID to `merge_worktree` to record the Git result. The coordinator closes the item explicitly after checking the result.
+
+The CLI and MCP tools share the board in the daemon’s state directory. For a named or Graveyard-managed daemon, pass its directory with `acpee --state-dir <dir> work …`.
+
+```sh
+acpee work create "Fix sidebar scrolling" --description "Keep the last row visible"
+acpee work list --ready-only
+acpee work get <work-item-id>
+acpee work turn <work-item-id> <task-id>
+acpee work update <work-item-id> --state done --resolution "Reviewed and merged"
+```
+
+A ready item is open, all its dependencies are done, and its linked turns and merges have settled. A cancelled dependency continues to block its dependants until the coordinator edits their dependencies. Linked prompts, final reports and merge outcomes remain on the board after workers exit and ordinary turn history expires. If the daemon stops during Git, the item records an interrupted attempt on startup. Inspect the worktree and repository before retrying.
+
+The board opens on the 25 newest open assignments. Use `before` to page or request `state: "done"` or `"cancelled"` for closed work. Opening an item returns pending questions plus its eight most recent turns and eight most recent Git attempts. Follow the separate history cursors when needed. Use `get_work_item_turn(work_item_id, task_id)` to read one full review, including after worker cleanup.
+
+For a rolling pool, call `await_events` with `compact: true`, the pool’s `group_id` and `wake_on: "interrupt_or_any_done"`. Start with the dispatch response’s `wait_seq` so a fast completion is visible on the first wait. Continue with the last returned `seq` as `since_seq`, including when adding workers to the same pool. Each page carries current work, unanswered interrupts, and up to 25 new settlement positions with a short summary and review verdict. Drain `has_more` pages before waiting again. A daemon restart or a gap in retained turns returns `resync_required` and a fresh cursor. Read the open board and any affected items to resume. A compact wait without a cursor starts watching from the time of the call.
+
+**Watching changes.** Coordinators use `await_events` for questions, permissions and batch completion. MCP clients can also discover the poll-only `acpee.activity` feed with `events/list`. Call `events/poll` with `{"name":"acpee.activity","cursor":null}` to start watching, then pass back the returned cursor. The feed retains the latest 4,096 changes per daemon, across restarts. On `hasMore`, fetch the next page. On `truncated`, refresh the board or worker snapshot. Each event carries identifiers for retrieving the affected records. [MCP Events specification](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)
+
+**Waiting for a merge.** A client that declares the MCP Tasks extension on a board-linked `merge_worktree` request receives a durable task handle. Poll `tasks/get` for the same tool result an ordinary caller receives directly. Once acpee accepts the Git operation it finishes under the workspace lock, including if the caller disconnects or requests cancellation. Worker turns continue to use `dispatch_prompts`, `resolve_interrupt` and `await_events`. [MCP Tasks specification](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks)
+
 ### Seed a warm build cache
 
 Add a `.worktreeinclude` file to the root of your repository. For example, to reuse a Rust build cache while leaving out incremental compilation data:
@@ -205,7 +234,7 @@ Use a returned choice value or its unique display name. Omit either field to kee
 
 Each record in `agents[]` includes the harness’s current model and effort values. Either field can be `null` when unknown. Model switches and harness configuration updates refresh the card, and the last known selection survives daemon restarts.
 
-In `await_events`, passing `since_seq` includes full outcomes for newly settled tasks. Older settled tasks contain just `id`, `agent_id`, `status`, and `outcome_chars` (the character count of the serialized outcome, or zero when absent). Fetch the original outcome through `inspect_agent`. Omit `since_seq` for the full snapshot.
+In the legacy `await_events` view (omit `compact`), passing `since_seq` includes full outcomes for newly settled tasks. Older settled tasks contain just `id`, `agent_id`, `status`, and `outcome_chars` (the character count of the serialized outcome, or zero when absent). Fetch the original outcome through `inspect_agent`. Omit `since_seq` for the full snapshot.
 
 **Polling status.** `acpee status` and `GET /v1/status` return every agent whose status is other than `terminated` (including failed agents), active tasks and pending interrupts. Task outcomes are omitted. The `totals` object counts live and terminated agents and active and settled tasks. A new CLI also trims responses from older daemons, so upgrading the CLI takes effect for existing coordinators immediately.
 

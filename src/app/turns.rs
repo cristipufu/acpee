@@ -25,11 +25,19 @@ impl TurnService {
             .into());
         }
 
+        let wait_seq = *self.registry.subscribe(true).borrow();
         let mut task_ids = Vec::with_capacity(items.len());
         let mut watched_agents = Vec::with_capacity(items.len());
 
         for item in items {
-            let task_id = self.start_background_turn(&item.agent_id, item.prompt)?;
+            let task_id = self.start_background_turn(&item.agent_id, item.prompt, item.work_item_id)
+                .map_err(|error| {
+                    if task_ids.is_empty() {
+                        return error;
+                    }
+                    let started = task_ids.iter().map(TaskId::as_str).collect::<Vec<_>>().join(", ");
+                    AppError::Runtime(format!("dispatch failed for {}: {error}. Already started tasks: {started}. Remaining assignments were skipped.", item.agent_id))
+                })?;
             watched_agents.push(item.agent_id);
             task_ids.push(task_id);
         }
@@ -37,24 +45,27 @@ impl TurnService {
         if wait_mode == DispatchWaitMode::UntilInterruptOrDone {
             let _ = self
                 .status
-                .await_events(
+                .wait(
                     Some(watched_agents),
                     None,
                     WakeCondition::InterruptOrAllDone,
+                    None,
                     Duration::from_secs(300),
+                    WaitView::ActiveBatch,
                 )
                 .await?;
         }
 
-        self.registry.dispatched_tasks(task_ids)
+        self.registry.dispatched_tasks(task_ids, wait_seq)
     }
 
     fn start_background_turn(
         &self,
         agent_id: &AgentId,
         prompt: String,
+        work_item_id: Option<crate::domain::ids::WorkItemId>,
     ) -> Result<TaskId, AppError> {
-        let (task_id, session) = self.registry.begin_turn(agent_id, &prompt)?;
+        let (task_id, session) = self.registry.begin_turn(agent_id, &prompt, work_item_id)?;
         let registry = self.registry.clone();
         let id = agent_id.clone();
         let task = task_id.clone();

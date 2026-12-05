@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.5
+
+### Carry assignments from build through review and merge
+
+- Create durable work items from MCP or `acpee work`. Link builder turns, reviews and Git merges with the same `work_item_id`. Track dependencies, pending questions and merge results across coordinator sessions. Linked reports remain available after ordinary turn retention or worker cleanup.
+- The board opens on the 25 newest open assignments. An item shows eight recent turn summaries and eight recent merge attempts. Page back for older decisions, filter explicitly for closed work, or use `get_work_item_turn` to retrieve one full review and its findings.
+- Rolling pools can call `await_events` with `compact: true`. Start with the dispatch batch’s `wait_seq`, then use each returned `seq` to receive active work, unanswered questions and brief new completions. Backlogs are paged. Cursor gaps tell the coordinator to refresh the board.
+- Clients that support MCP Events can poll the durable `acpee.activity` feed. It retains the latest 4,096 changes and signals a replay gap. Clients that support MCP Tasks can track a board-linked merge by its task ID, including after reconnecting.
+- Existing Graveyard status calls, unlinked dispatch and ordinary waits keep their existing contracts. An active daemon can finish its current work during an upgrade. Start a daemon on 0.4.5 to use the board and compact waits.
+
 ## 0.4.4
 
 ### Preserve worker visibility when a daemon is busy

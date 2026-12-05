@@ -8,7 +8,6 @@ use crate::infra::sqlite_repo::SqliteStateRepository;
 use crate::ports::error::AppError;
 use rmcp::ServerHandler;
 use rmcp::model::Tool;
-use rmcp::task_manager::TaskManager;
 use serde_json::Value;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -115,7 +114,7 @@ fn coordinator_and_worker_mcp_tools_have_rich_self_documenting_schemas_and_instr
     let dir = tempdir()?;
     let orch = build_test_orchestrator(dir.path())?;
 
-    let coord = CoordinatorMcpServer::new(Arc::clone(&orch), TaskManager::new());
+    let coord = CoordinatorMcpServer::new(Arc::clone(&orch));
     let coord_info = coord.get_info();
     let coord_instructions = coord_info.instructions.as_deref().unwrap_or("");
     assert!(
@@ -125,6 +124,11 @@ fn coordinator_and_worker_mcp_tools_have_rich_self_documenting_schemas_and_instr
     );
 
     let expected_coord_tools = [
+        "create_work_item",
+        "list_work_items",
+        "get_work_item",
+        "get_work_item_turn",
+        "update_work_item",
         "list_profiles",
         "spawn_agents",
         "dispatch_prompts",

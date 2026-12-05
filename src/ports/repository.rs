@@ -13,8 +13,25 @@ pub struct StatusRecords {
     pub task_count: usize,
 }
 
+/// Restricts database reads to the current coordinator poll. Sequence bounds
+/// are exclusive at the start and inclusive at the end.
+pub struct WaitScope<'a> {
+    pub agents: Option<&'a [AgentId]>,
+    pub group: Option<&'a crate::domain::ids::GroupId>,
+}
+pub struct WaitPage {
+    pub seq: u64,
+    pub history_pruned: bool,
+    pub has_more: bool,
+    pub agents: Vec<AgentRecord>,
+    pub tasks: Vec<TaskSummary>,
+    pub pending: Vec<InterruptRecord>,
+}
+
 /// Durable persistence boundary backing stateless MCP requests.
-pub trait StateRepository: Send + Sync {
+pub trait StateRepository:
+    super::work_items::WorkItemRepository + super::activity_feed::ActivityFeed
+{
     fn forget_agent(&self, id: &AgentId) -> Result<(), AppError>;
     fn record_process(&self, agent: &AgentId, process: &WorkerProcess) -> Result<(), AppError>;
     fn forget_process(&self, agent: &AgentId) -> Result<(), AppError>;
@@ -36,8 +53,20 @@ pub trait StateRepository: Send + Sync {
     fn get_task(&self, id: &TaskId) -> Result<Option<TaskRecord>, AppError>;
     fn list_tasks(&self) -> Result<Vec<TaskRecord>, AppError>;
 
+    fn wait_page(
+        &self,
+        scope: &WaitScope<'_>,
+        after: u64,
+        head: u64,
+        changed: &[(AgentId, u64)],
+    ) -> Result<WaitPage, AppError>;
     fn list_task_summaries(&self, since_seq: Option<u64>) -> Result<Vec<TaskSummary>, AppError>;
-    fn agent_tasks(&self, agent: &AgentId) -> Result<Vec<TaskRecord>, AppError>;
+    fn agent_tasks(
+        &self,
+        agent: &AgentId,
+        task: Option<&TaskId>,
+        limit: Option<u32>,
+    ) -> Result<Vec<TaskRecord>, AppError>;
 
     fn upsert_interrupt(&self, record: &InterruptRecord) -> Result<(), AppError>;
     fn get_interrupt(&self, id: &InterruptId) -> Result<Option<InterruptRecord>, AppError>;

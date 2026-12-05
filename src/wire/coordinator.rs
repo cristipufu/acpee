@@ -59,6 +59,11 @@ json_model!(SpawnAgentRequest, SpawnAgentRequestDto, deserialize);
 #[serde(remote = "DispatchPromptItem")]
 #[schemars(rename = "DispatchPromptItem")]
 pub(crate) struct DispatchPromptItemDto {
+    /// Optional durable work item for this turn. Multiple workers can contribute to one open item after its dependencies are done.
+    #[serde(default)]
+    #[serde_as(as = "Option<JsonModel>")]
+    #[schemars(with = "Option<String>")]
+    work_item_id: Option<WorkItemId>,
     /// Target `agent_id` returned by `spawn_agents`. The worker must currently be in `"idle"` status.
     #[serde_as(as = "JsonModel")]
     #[schemars(with = "String")]
@@ -163,6 +168,10 @@ json_model!(SpawnResult, SpawnResultDto, serialize);
 #[derive(Serialize)]
 #[serde(remote = "DispatchedTaskSummary")]
 pub(crate) struct DispatchedTaskSummaryDto {
+    wait_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<JsonModel>")]
+    work_item_id: Option<WorkItemId>,
     #[serde_as(as = "JsonModel")]
     task_id: TaskId,
     #[serde_as(as = "JsonModel")]
@@ -196,6 +205,10 @@ json_model!(AgentCard, AgentCardDto, serialize);
 #[serde(remote = "AwaitEventsSnapshot")]
 pub(crate) struct AwaitEventsSnapshotDto {
     timed_out: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_more: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resync_required: bool,
     seq: u64,
     #[serde_as(as = "Vec<JsonModel>")]
     agents: Vec<AgentCard>,

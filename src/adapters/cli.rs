@@ -36,6 +36,11 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Manage durable work items using the coordinator's authenticated MCP endpoint.
+    Work {
+        #[command(subcommand)]
+        action: super::work_items::BoardCommand,
+    },
     /// Preview or tear down all acpee-owned workers and workspaces, emitting one JSON report.
     Teardown {
         #[arg(long)]
@@ -140,6 +145,11 @@ impl Cli {
                 if report.failed() {
                     std::process::exit(1);
                 }
+            }
+            Command::Work { action } => {
+                let (name, arguments) = action.tool_call()?;
+                let result = super::stdio_shim::board_call(&state_dir, name, arguments).await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
             }
             Command::Status { all } => {
                 let status = fetch_status(&state_dir, all).await?;

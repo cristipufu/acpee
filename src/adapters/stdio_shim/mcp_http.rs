@@ -37,7 +37,13 @@ impl HttpEndpoint<'_> {
         if let Some(method) = frame["method"].as_str() {
             builder = builder.header("Mcp-Method", method);
         }
-        if let Some(name) = frame["params"]["name"].as_str() {
+        let routing_name = match frame["method"].as_str() {
+            Some("tasks/get" | "tasks/update" | "tasks/cancel") => {
+                frame["params"]["taskId"].as_str()
+            }
+            _ => frame["params"]["name"].as_str(),
+        };
+        if let Some(name) = routing_name {
             builder = builder.header("Mcp-Name", name);
         }
 

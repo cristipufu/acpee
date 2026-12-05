@@ -27,6 +27,13 @@ where
         .collect()
 }
 
+/// Short coordinator previews use the same precedence for live and archived turns.
+pub(super) fn turn_preview_sql(record: &str, chars: &str) -> String {
+    format!("substr(coalesce(json_extract({record},'$.error_message'),
+        json_extract({record},'$.outcome.structured_report.summary'),
+        json_extract({record},'$.outcome.assistant_text'), json_extract({record},'$.prompt'),''),1,{chars})")
+}
+
 fn storage(error: rusqlite::Error) -> AppError {
     AppError::Storage(error.to_string())
 }
@@ -48,7 +55,7 @@ pub(super) fn task_summaries(
     let sql = format!("SELECT CASE WHEN ?2 IS NOT NULL AND status IN ('completed','cancelled','failed')
                     AND coalesce(json_extract(record_json, '$.settled_seq'), 0) <= ?2
                 THEN json_object('id', id, 'agent_id', agent_id, 'status', status,
-                    'outcome_chars', coalesce(length(json_extract(record_json, '$.outcome')),0))
+                    'work_item_id', json_extract(record_json, '$.work_item_id'), 'outcome_chars', coalesce(length(json_extract(record_json, '$.outcome')),0))
                 ELSE json_set(json_remove(record_json, '$.prompt', '$.settled_seq'), '$.prompt_preview',
                     substr(json_extract(record_json, '$.prompt'), 1, ?1))
                 END FROM tasks {selection} ORDER BY updated_at_ms DESC");
